@@ -62,7 +62,7 @@ static Result cmd(const uint8_t *cdb, int cdblen, uint32_t len, bool in, uint8_t
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
     Vfat *v;
-    CHECK(vfat_open(&v, &posix_backend, &posix_alloc, argv[1], 4u << 20, 0) == VFAT_OK);
+    CHECK(vfat_open(&v, &posix_backend, &posix_alloc, argv[1], 4u << 20, VFAT_FREE_UNKNOWN) == VFAT_OK);
     msc_init(&m, v);
     m.no_stall = false;
     static uint8_t buf[1 << 20], ref[1 << 20];

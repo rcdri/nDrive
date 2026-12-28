@@ -51,7 +51,7 @@ static uint32_t ram_bytes(unsigned mb) {
 /* VFAT_FREE_MB: free space to show, beyond what fits in RAM (scratch file). */
 static uint32_t free_bytes(void) {
     const char *e = getenv("VFAT_FREE_MB");
-    return e ? (uint32_t)atoi(e) << 20 : 0;
+    return e ? (uint32_t)atoi(e) << 20 : VFAT_FREE_UNKNOWN;
 }
 
 /* session ROOT OVERLAY_MB IMG0 IMG1 ... : one snapshot, one sync per image. */
@@ -153,7 +153,7 @@ int main(int argc, char **argv) {
         r = vfat_write(v, changed[i], 1, y + (size_t)changed[i] * 512);
         if (r != VFAT_OK) { printf("write error %d at %u\n", r, changed[i]); break; }
     }
-    printf("wrote %u sectors, %u overlay blocks\n", nc, vfat_written_blocks(v));
+    printf("wrote %u sectors, %u overlay blocks\n", nc, vfat_grown(v) / VFAT_BLOCK);
     /* The host reads its own writes back. */
     uint8_t s[512];
     for (uint32_t i = 0; i < n && r == VFAT_OK; i += 97) {

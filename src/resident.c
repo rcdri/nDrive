@@ -1,7 +1,7 @@
 /* Resident hook framework, from nKits common/resident.c
  * (https://github.com/Ziyang-Bai/nKits, Copyright (c) 2026 Ziyang-Bai, GPL v3).
  * Kept ABI compatible with nKits (same root magic/ABI) so both can be resident
- * together. nDrive changes: explorer hook removed; seek, keep-awake helpers.
+ * together. nDrive changes: explorer hook removed; seek, keep-awake and event-room helpers.
  */
 #include "resident.h"
 
@@ -231,6 +231,30 @@ static void wake_events(void) {
    (disk, sectors per cluster, bytes per sector, free clusters, total clusters). */
 static int (*fs_freespace)(uint16_t, uint8_t *, uint16_t *, uint32_t *, uint32_t *);
 
+/* The table of the file system My Documents is on, and its disk; NULL if it is
+   not the expected one. */
+static const uintptr_t *driver_table(uint16_t *disk) {
+    DSTAT stat;
+    memset(&stat, 0, sizeof(stat));
+    if (NU_Get_First(&stat, "A:\\documents\\*")) return NULL;
+    FileMount *mount = stat.unknown6;
+    NU_Done(&stat);
+    if (!ram_range((uintptr_t)mount, sizeof(*mount)) ||
+        !ram_range((uintptr_t)mount->filesystem, 136) ||
+        memcmp(mount->filesystem, "REL", 4)) return NULL;
+    /* The REL table remains at filesystem+20 when nUSB owns the mount table. */
+    const uintptr_t *words = (const uintptr_t *)((const char *)mount->filesystem + 20);
+    for (unsigned i = 4; i < sizeof(FileOps) / 4; ++i) {
+        if (i >= 10 && i < 17) continue;
+        if (words[i] < RAM_START || words[i] >= 0x11000000u || (words[i] & 3)) return NULL;
+    }
+    if (words[23] >= RAM_START && words[23] < 0x11000000u && !(words[23] & 3) &&
+        *(const uint32_t *)words[23] == 0xe92d4800u)                /* push {fp, lr} */
+        fs_freespace = (void *)words[23];
+    *disk = mount->disk;
+    return words;
+}
+
 static bool bind_files(const uint32_t *table) {
     uint32_t *first = (uint32_t *)table[e_NU_Get_First];
     if (!ram_range((uintptr_t)first, 16) || first[0] != 0xe92d40f8u ||
@@ -243,26 +267,9 @@ static bool bind_files(const uint32_t *table) {
         return false;
     root->file_take = (void *)take;
     root->file_give = (void *)give;
-    DSTAT stat;
-    memset(&stat, 0, sizeof(stat));
-    if (NU_Get_First(&stat, "A:\\documents\\*")) return false;
-    FileMount *mount = stat.unknown6;
-    NU_Done(&stat);
-    if (!ram_range((uintptr_t)mount, sizeof(*mount)) ||
-        !ram_range((uintptr_t)mount->filesystem, 136) ||
-        memcmp(mount->filesystem, "REL", 4)) return false;
-    /* The REL table remains at filesystem+20 when nUSB owns the mount table. */
-    const FileOps *ops = (const FileOps *)((const char *)mount->filesystem + 20);
-    const uintptr_t *words = (const uintptr_t *)ops;
-    for (unsigned i = 4; i < sizeof(*ops) / 4; ++i) {
-        if (i >= 10 && i < 17) continue;
-        if (words[i] < RAM_START || words[i] >= 0x11000000u || (words[i] & 3)) return false;
-    }
-    root->files = *ops;
-    root->disk = mount->disk;
-    if (words[23] >= RAM_START && words[23] < 0x11000000u && !(words[23] & 3) &&
-        *(const uint32_t *)words[23] == 0xe92d4800u)                /* push {fp, lr} */
-        fs_freespace = (void *)words[23];
+    const uintptr_t *words = driver_table(&root->disk);
+    if (!words) return false;
+    root->files = *(const FileOps *)words;
     return true;
 }
 
@@ -584,6 +591,9 @@ void *resident_install(uint32_t id, const char *build, void *state, size_t size,
         *error = "Resident slots full";
         return NULL;
     }
+    /* another program installed the framework: this copy's own variables */
+    uint16_t disk;
+    if (!fs_freespace) driver_table(&disk);
     nl_set_resident();
     unsigned mask = resident_lock();
     empty->state = state;
@@ -785,6 +795,11 @@ int resident_seek(int fd, int offset, int whence) {
 /* Restart the automatic power-down countdown (as a key press would). */
 void resident_keep_awake(void) {
     if (root && root->activity && root->activity[0]) root->activity[1] = 0;
+}
+
+bool resident_event_room(void) {
+    const volatile uint32_t *queue = root ? root->event_queue : NULL;   /* Nucleus's control block: */
+    return queue && queue[10] >= 16 * queue[9];                         /* words free, words per event */
 }
 
 bool resident_ready(void) {

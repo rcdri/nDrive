@@ -98,6 +98,15 @@ static void scratch_close(void *c, int h) { (void)c; close(h); }
 const VfatBackend posix_backend = { &ctx, list, rd, read_done, create, wr, cl, mk, rm, ul, rn, now,
                                     NULL, scratch_open, scratch_io, scratch_close };
 
-static void *a(size_t n) { return malloc(n); }
+/* VFAT_LARGE=N: only the first N pieces of 200 KB or more are to be had, as when an app has taken the calculator's memory */
+static void *a(size_t n) {
+    static int left = -2;
+    if (left == -2) { const char *e = getenv("VFAT_LARGE"); left = e ? atoi(e) : -1; }
+    if (n >= (200u << 10) && left >= 0) {
+        if (!left) return NULL;
+        --left;
+    }
+    return malloc(n);
+}
 static void f(void *p) { free(p); }
 const VfatAllocator posix_alloc = { a, f };

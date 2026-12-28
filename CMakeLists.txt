@@ -23,6 +23,7 @@ add_custom_command(
 add_nspire_program(ndrive
     SOURCES ${NDRIVE_SOURCES} ${BUILD_ID_H}
     NAME "nDrive"
+    AUTHOR "rcdri"
     GENZEHN_FLAGS --240x320-support true --uses-lcd-blit true
     GC_SECTIONS)
 target_include_directories(ndrive PRIVATE src third_party/fatfs ${CMAKE_BINARY_DIR}/gen)

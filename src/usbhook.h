@@ -26,6 +26,7 @@ typedef struct {
     volatile bool configured;
     volatile uint32_t descriptors;  /* composite config descriptors sent */
     volatile uint32_t activity;     /* SETUP packets and address/config writes */
+    volatile uint32_t cancels;      /* a copy has been cancelled on the computer */
 } UsbHookState;
 
 extern UsbHookState usbhook;

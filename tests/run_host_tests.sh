@@ -29,6 +29,11 @@ if NDRIVE_FAIL_WRITES=3 LD_PRELOAD="$B/fakeusb.so" mtp-sendfile "$B/work/full.bi
     [ ! -e "$B/root/full.bin" ] && echo "PASS failed write is reported and leaves no partial file" || { echo "FAIL partial file left"; exit 1; }
 else echo "FAIL failed write not reported"; exit 1; fi
 
+# A computer that says anything at any time, a storage that fails, no memory (32 bits like the calculator: needs gcc-multilib).
+FUZZ="-m32 -fno-pie -no-pie -std=gnu99 -D_GNU_SOURCE -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Wno-unused-function -Isrc -Itests"
+gcc $FUZZ tests/mtp/fuzz_mtp.c src/mtp.c -o "$B/fuzz_mtp"
+env -u NDRIVE_ROOT "$B/fuzz_mtp" "${FUZZ_ROUNDS:-2000}" "$(date +%s)"
+
 # ---- USB drive mode: virtual FAT volume (fsck.fat + mtools) and the SCSI layer.
 # Needs mtools and dosfstools.
 mkdir -p build
@@ -45,4 +50,17 @@ python3 tests/fat/run_session_tests.py | tail -1
 echo "-- virtual FAT, 256 KB of RAM and a scratch file"
 VFAT_RAM_KB=256 VFAT_FREE_MB=40 python3 tests/fat/run_vfat_tests.py | tail -1
 VFAT_RAM_KB=256 VFAT_FREE_MB=40 python3 tests/fat/run_session_tests.py | tail -1
+echo "-- virtual FAT, the RAM it counts on is gone when it is needed"
+VFAT_LARGE=1 VFAT_RAM_KB=8192 VFAT_FREE_MB=8 python3 tests/fat/run_vfat_tests.py | tail -1
+VFAT_LARGE=1 VFAT_RAM_KB=8192 VFAT_FREE_MB=8 python3 tests/fat/run_session_tests.py | tail -1
+echo "-- virtual FAT, a computer that writes in any order, stops in between, or writes nonsense"
+H="$B/hostfat"; mkdir -p "$H"                       # its side is a second FatFs, one that writes
+cp third_party/fatfs/ff.c third_party/fatfs/ff.h third_party/fatfs/diskio.h third_party/fatfs/ffunicode.c "$H/"
+sed 's/^#define FF_FS_READONLY.*/#define FF_FS_READONLY 0/' third_party/fatfs/ffconf.h > "$H/ffconf.h"
+gcc -m32 -fno-pie -std=gnu99 -O2 -w -I"$H" -Itests/fat -c tests/fat/hostfat.c -o "$H/hostfat.o"
+objcopy $(for f in mount write patch mkdir unlink rename walk; do echo "--keep-global-symbol=host_$f"; done) "$H/hostfat.o"
+gcc $FUZZ -Itests/fat -Ithird_party/fatfs tests/fat/fuzz_vfat.c src/vfat.c third_party/fatfs/ff.c third_party/fatfs/ffunicode.c "$H/hostfat.o" -o "$B/fuzz_vfat"
+"$B/fuzz_vfat" "${FUZZ_ROUNDS:-2000}" "$(date +%s)"
+gcc $FUZZ -Itests/fat -Ithird_party/fatfs tests/fat/fuzz_msc.c src/msc.c src/vfat.c third_party/fatfs/ff.c third_party/fatfs/ffunicode.c -o "$B/fuzz_msc"
+"$B/fuzz_msc" "${FUZZ_ROUNDS:-1000}" "$(date +%s)"
 echo "HOST TESTS DONE"
