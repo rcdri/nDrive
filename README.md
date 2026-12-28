@@ -18,8 +18,8 @@ Either mode can show the **whole calculator** or only **My Documents**.
 
 ## Using it
 
-1. Copy `ndrive.tns` into **My Documents > ndless > startup** and restart the
-   calculator (or open the file once). From the startup folder it starts
+1. Copy [`ndrive.tns`](https://github.com/rcdri/nDrive/releases/latest) into
+   **My Documents > ndless > startup** and restart the calculator (or open the file once). From the startup folder it starts
    silently.
 2. Plug the calculator into a computer.
 3. A file copied into My Documents is announced with the OS's own **Document
@@ -124,6 +124,11 @@ sees a composite device.
 If something goes wrong: rename `ndless/startup/ndrive.tns` and reset.
 
 ## Building and testing
+
+GitHub builds `ndrive.tns` with every push to `main` and, when it has changed,
+publishes it under [Releases](https://github.com/rcdri/nDrive/releases).
+`.github/workflows/build.yml` has every step, from the
+[Ndless SDK](https://github.com/giraf-fe/ndless-sdk-cmake) on.
 
 ```sh
 cmake -S . -B build-calc -G Ninja -DCMAKE_BUILD_TYPE=Release \
