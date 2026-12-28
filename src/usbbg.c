@@ -12,7 +12,7 @@
 
 #include <string.h>
 
-#include "resident.h"
+#include "layer.h"
 #include "usbhook.h"
 
 #define USB_BASE 0xb0000000u
@@ -73,7 +73,7 @@ static struct {
 /* ------------------------------------------------------------------ time */
 
 uint32_t usb_millis(void) {
-    unsigned mask = resident_lock();        /* timer callback and event task */
+    uint32_t mask = layer_lock();        /* nDrive's own task and TI-OS's event task */
     uint16_t now = (uint16_t)TIMER_32K;     /* counts down at 32768 Hz */
     if (!bg.timer_started) { bg.last_tick = now; bg.timer_started = true; }
     uint16_t delta = bg.up ? (uint16_t)(now - bg.last_tick) : (uint16_t)(bg.last_tick - now);
@@ -105,7 +105,7 @@ uint32_t usb_millis(void) {
         if (rtc - bg.rtc_base > 60u) { bg.rtc_base = rtc; bg.ms_base = bg.ms; }
     }
     uint32_t ms = bg.ms;
-    resident_unlock(mask);
+    layer_unlock(mask);
     return ms;
 }
 
@@ -126,12 +126,12 @@ void usb_clock_calibrate(void) {
         last = now;
     }
     if (guard >= limit) return;
-    unsigned mask = resident_lock();
+    uint32_t mask = layer_lock();
     bg.up = nup > ndown;
     uint32_t rate = bg.up ? up : down;
     if (rate >= 1000u) bg.rate = rate;
     bg.timer_started = false;
-    resident_unlock(mask);
+    layer_unlock(mask);
 }
 
 uint32_t usb_clock_rate(void) { return bg.rate; }

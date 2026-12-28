@@ -106,6 +106,9 @@ DMA transfer; a line `dma=big` in the settings file uses long transfers
 
 ## Status
 
+Since 2.0.0 nDrive uses [nLayer](https://github.com/rcdri/nLayer) to stay loaded. That version has only been
+tested in the emulator so far, on a CX II-T; on a CX II CAS it has not been tried at all.
+
 Tested in the Firebird emulator (CX II-T, OS 6.4.0.74, Ndless r2023), against
 real libmtp, and against `fsck.fat`/mtools. Earlier USB-drive builds ran on a
 real CX II-T. **Not yet confirmed on hardware:** the MTP mode (interface name
@@ -128,7 +131,8 @@ If something goes wrong: rename `ndless/startup/ndrive.tns` and reset.
 GitHub builds `ndrive.tns` with every push to `main` and, when it has changed,
 publishes it under [Releases](https://github.com/rcdri/nDrive/releases).
 `.github/workflows/build.yml` has every step, from the
-[Ndless SDK](https://github.com/giraf-fe/ndless-sdk-cmake) on.
+[Ndless SDK](https://github.com/giraf-fe/ndless-sdk-cmake) on. Get the source with
+`git clone --recursive`: nLayer is a repository of its own.
 
 ```sh
 cmake -S . -B build-calc -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -149,7 +153,7 @@ The emulator tests need Firebird (commit b10f3b5) with
 
 Copyright (C) 2026 [rcdri](https://github.com/rcdri). GNU GPL v3 or later (see LICENSE).
 
-- `src/resident.*`: from [nKits](https://github.com/Ziyang-Bai/nKits),
-  (C) 2026 Ziyang-Bai, GPL v3, modified.
+- `nlayer`: [nLayer](https://github.com/rcdri/nLayer), what lets nDrive live beside TI-OS,
+  (C) 2026 rcdri, Mozilla Public License 2.0.
 - `third_party/fatfs`: FatFs R0.16 (C) ChaN, BSD-style 1-clause licence,
   configured read-only.

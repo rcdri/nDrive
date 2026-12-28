@@ -17,6 +17,8 @@ jobs:
     runs-on: ubuntu-24.04         # it has the compiler that nDrive is tested with, ARM GCC 13.2.1
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true        # nLayer
 
       - name: Install the compiler
         run: |

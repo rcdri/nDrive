@@ -5,36 +5,27 @@
 
 #include <fcntl.h>
 #include <libndls.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
-#include "resident.h"
+#include "layer.h"
 #include "usbbg.h"
-
-#define S_DIR 0040000u
-
-typedef struct {
-    unsigned short st_dev;
-    unsigned int st_ino, st_mode;
-    unsigned short st_nlink, st_uid, st_gid, st_rdev;
-    unsigned int st_size, st_atime, st_mtime, st_ctime;
-} NucStat;
 
 static struct {
     int fd;                             /* the file that the computer is reading, and when it last did */
     uint32_t read_ms;
     char path[FS_PATH_MAX];
-    void *(*opendir)(const char *);
-    struct { char d_name[1]; } *(*readdir)(void *);
-    int (*closedir)(void *);
-    int (*stat)(const char *, NucStat *);
-    int (*mkdir)(const char *, int);
-    int (*rmdir)(const char *);
-    void *(*malloc)(size_t);
-    void (*free)(void *);
 } fs = { .fd = -1 };
 
 /* The folder shown as "/" to the computer: "" (everything) or e.g. "/documents". */
 static char base[32];
+
+/* Files, folders and memory: the C library's functions, which nLayer leads straight
+   to TI-OS's own. So they work in the middle of one of Ndless's system calls, too. */
+static uint32_t seconds(void) { return *(volatile uint32_t *)0x90090000u; }
 
 static const char *real(const char *path, char *out) {
     if (!base[0]) return path;
@@ -55,11 +46,11 @@ void calcfs_set_root(const char *dir) {
 }
 
 bool calcfs_save(const char *path, const char *text) {
-    int fd = resident_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd < 0) return false;
     size_t n = strlen(text);
-    bool ok = resident_write(fd, text, n) == (int)n;
-    return resident_close(fd) >= 0 && ok;
+    bool ok = write(fd, text, n) == (int)n;
+    return close(fd) >= 0 && ok;
 }
 
 /* ------------------------------------------------------- NspireLogs.zip
@@ -84,17 +75,16 @@ void calcfs_virtual_logs(bool on, void (*build)(char *path)) {
 /* Build the archive unless that was done in the last half minute (a listing
    is soon followed by the read, which must find the size it was told). */
 static uint32_t logs_size(void) {
-    uint32_t t = resident_seconds();
+    uint32_t t = seconds();
     if (logs.path[0] && t - logs.built_at < 30u) return logs.size;
     static char buf[64];
     strcpy(buf, LOGS_ZIP);
     logs.build(buf);
     buf[49] = 0;
-    NucStat st;
-    memset(&st, 0, sizeof(st));
+    struct stat st;
     logs.path[0] = 0;
     logs.size = 0;
-    if (!strcmp(buf, LOGS_ZIP) || fs.stat(buf, &st) < 0 || !st.st_size) return 0;
+    if (!strcmp(buf, LOGS_ZIP) || stat(buf, &st) || !st.st_size) return 0;
     strcpy(logs.path, buf);
     logs.size = st.st_size;
     logs.built_at = t;
@@ -109,18 +99,18 @@ static const char *scratch_path;
 static int scratch_open(void *ctx) {
     (void)ctx;
     for (unsigned i = 0; i < 2; ++i) {
-        int fd = resident_open(scratch_paths[i], O_RDWR | O_CREAT | O_TRUNC, 0666);
+        int fd = open(scratch_paths[i], O_RDWR | O_CREAT | O_TRUNC, 0666);
         if (fd >= 0) { scratch_path = scratch_paths[i]; return fd; }
     }
     return -1;
 }
 
-static int scratch_io(void *ctx, int h, uint32_t off, void *buf, uint32_t len, bool write) {
+static int scratch_io(void *ctx, int h, uint32_t off, void *buf, uint32_t len, bool out) {
     (void)ctx;
-    if (resident_seek(h, (int)off, SEEK_SET) < 0) return -1;
+    if (lseek(h, (int)off, SEEK_SET) < 0) return -1;
     for (uint32_t done = 0; done < len;) {
-        int n = write ? resident_write(h, (const char *)buf + done, len - done)
-                      : resident_read(h, (char *)buf + done, len - done);
+        int n = out ? write(h, (const char *)buf + done, len - done)
+                      : read(h, (char *)buf + done, len - done);
         if (n <= 0) return -1;
         done += (uint32_t)n;
     }
@@ -129,8 +119,8 @@ static int scratch_io(void *ctx, int h, uint32_t off, void *buf, uint32_t len, b
 
 static void scratch_close(void *ctx, int h) {
     (void)ctx;
-    resident_close(h);
-    if (scratch_path) resident_remove(scratch_path);
+    close(h);
+    if (scratch_path) remove(scratch_path);
     scratch_path = NULL;
 }
 
@@ -168,7 +158,7 @@ static int list(void *ctx, const char *dir, FsListCb cb, void *user) {
     (void)ctx;
     if (!dir[0]) dir = "/";
     dir = REAL(dir);
-    void *d = fs.opendir(dir);
+    NUC_DIR *d = nuc_opendir(dir);
     if (!d) return -1;
     char path[FS_PATH_MAX];
     size_t dl = strlen(dir);
@@ -178,7 +168,7 @@ static int list(void *ctx, const char *dir, FsListCb cb, void *user) {
     for (;;) {
         uint8_t dstat[DSTAT_END];
         memcpy(dstat, d, sizeof(dstat));                /* of the entry that comes now */
-        __typeof__(fs.readdir(d)) e = fs.readdir(d);
+        struct nuc_dirent *e = nuc_readdir(d);
         if (!e) break;
         const char *name = e->d_name;
         if (!strcmp(name, ".") || !strcmp(name, "..") || is_scratch(name)) continue;
@@ -191,10 +181,9 @@ static int list(void *ctx, const char *dir, FsListCb cb, void *user) {
         bool same_name = !strncmp((const char *)dstat + DSTAT_NAME, name, DSTAT_ATTR - DSTAT_NAME);
         if (quick != YES || !same_name) {
             /* The first one is asked for in both ways: TI-OS may be another one. */
-            NucStat st;
-            memset(&st, 0, sizeof(st));
-            if (fs.stat(path, &st) < 0) continue;
-            Entry real = { st.st_size, st.st_mtime ? st.st_mtime + YEARS_70_80 : 0, (st.st_mode & S_DIR) != 0 };
+            struct stat st;
+            if (stat(path, &st)) continue;
+            Entry real = { (uint32_t)st.st_size, st.st_mtim.tv_sec ? (uint32_t)st.st_mtim.tv_sec + YEARS_70_80 : 0, S_ISDIR(st.st_mode) };
             /* (Its seconds are half of what they should be, its days can be off by one: minutes will do.) */
             bool same = same_name && it.is_dir == real.is_dir && it.mtime / 60u % 60u == real.mtime / 60u % 60u &&
                 (real.is_dir || it.size == real.size);
@@ -204,13 +193,13 @@ static int list(void *ctx, const char *dir, FsListCb cb, void *user) {
         if (logs.on && !it.size && !strcmp(path, LOGS_ZIP)) it.size = logs_size();
         if (cb(user, name, it.is_dir, it.size, it.mtime) < 0) { result = -1; break; }
     }
-    fs.closedir(d);
+    nuc_closedir(d);
     return result;
 }
 
 static void read_done(void *ctx) {
     (void)ctx;
-    if (fs.fd >= 0) resident_close(fs.fd);
+    if (fs.fd >= 0) close(fs.fd);
     fs.fd = -1;
     fs.path[0] = 0;
 }
@@ -223,17 +212,17 @@ static int read_at(void *ctx, const char *path, uint32_t off, void *buf, uint32_
         read_done(ctx);
         const char *file = REAL(path);
         if (logs.on && logs.path[0] && !strcmp(file, LOGS_ZIP)) file = logs.path;
-        fs.fd = resident_open(file, O_RDONLY, 0);
+        fs.fd = open(file, O_RDONLY, 0);
         if (fs.fd < 0) return -1;
         size_t n = strlen(path);
         if (n >= sizeof(fs.path)) n = sizeof(fs.path) - 1;
         memcpy(fs.path, path, n);
         fs.path[n] = 0;
     }
-    if (resident_seek(fs.fd, (int)off, SEEK_SET) < 0) { read_done(ctx); return -1; }
+    if (lseek(fs.fd, (int)off, SEEK_SET) < 0) { read_done(ctx); return -1; }
     uint32_t got = 0;
     while (got < len) {
-        int n = resident_read(fs.fd, (char *)buf + got, len - got);
+        int n = read(fs.fd, (char *)buf + got, len - got);
         if (n < 0) { read_done(ctx); return -1; }
         if (n == 0) break;
         got += (uint32_t)n;
@@ -243,29 +232,29 @@ static int read_at(void *ctx, const char *path, uint32_t off, void *buf, uint32_
 
 static int create(void *ctx, const char *path) {
     (void)ctx;
-    return resident_open(REAL(path), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    return open(REAL(path), O_WRONLY | O_CREAT | O_TRUNC, 0666);
 }
 
 static int write_all(void *ctx, int h, const void *buf, uint32_t len) {
     (void)ctx;
     uint32_t done = 0;
     while (done < len) {
-        int n = resident_write(h, (const char *)buf + done, len - done);
+        int n = write(h, (const char *)buf + done, len - done);
         if (n <= 0) return -1;
         done += (uint32_t)n;
     }
     return (int)done;
 }
 
-static int close_h(void *ctx, int h) { (void)ctx; return resident_close(h); }
-static int mk(void *ctx, const char *p) { (void)ctx; return fs.mkdir(REAL(p), 0777) < 0 ? -1 : 0; }
-static int rm(void *ctx, const char *p) { (void)ctx; return fs.rmdir(REAL(p)) < 0 ? -1 : 0; }
-static int ul(void *ctx, const char *p) { (void)ctx; return resident_remove(REAL(p)); }
-static int rn(void *ctx, const char *a, const char *b) { (void)ctx; return resident_rename(REAL(a), REAL(b)); }
-static uint32_t now(void *ctx) { (void)ctx; return resident_seconds(); }
+static int close_h(void *ctx, int h) { (void)ctx; return close(h); }
+static int mk(void *ctx, const char *p) { (void)ctx; return mkdir(REAL(p), 0777) ? -1 : 0; }
+static int rm(void *ctx, const char *p) { (void)ctx; return rmdir(REAL(p)) ? -1 : 0; }
+static int ul(void *ctx, const char *p) { (void)ctx; return remove(REAL(p)); }
+static int rn(void *ctx, const char *a, const char *b) { (void)ctx; return rename(REAL(a), REAL(b)); }
+static uint32_t now(void *ctx) { (void)ctx; return seconds(); }
 static int space(void *ctx, uint64_t *total, uint64_t *available) {
     (void)ctx;
-    return resident_free_space(total, available) ? 0 : -1;
+    return layer_storage(total, available) ? 0 : -1;
 }
 
 /* TI-OS has one heap for everything. Below 1 MB it warns ("Low Memory"), and it
@@ -275,32 +264,21 @@ static int space(void *ctx, uint64_t *total, uint64_t *available) {
 #define LARGE (200u << 10)
 #define LEAVE (3u << 19)
 static void *alloc(size_t n) {
-    void *p = fs.malloc(n);
+    void *p = malloc(n);
     if (!p || n < LARGE) return p;
-    void *more = fs.malloc(LEAVE);
-    if (more) { fs.free(more); return p; }
-    fs.free(p);
+    void *more = malloc(LEAVE);
+    if (more) { free(more); return p; }
+    free(p);
     return NULL;
 }
-static void release(void *p) { fs.free(p); }
+static void release(void *p) { free(p); }
 
-bool calcfs_init(FsBackend *b, FsAllocator *a) {
-    fs.opendir = resident_native(e_opendir);
-    fs.readdir = resident_native(e_readdir);
-    fs.closedir = resident_native(e_closedir);
-    fs.stat = resident_native(e_stat);
-    fs.mkdir = resident_native(e_mkdir);
-    fs.rmdir = resident_native(e_rmdir);
-    fs.malloc = resident_native(e_malloc);
-    fs.free = resident_native(e_free);
-    if (!fs.opendir || !fs.readdir || !fs.closedir || !fs.stat || !fs.mkdir ||
-        !fs.rmdir || !fs.malloc || !fs.free) return false;
+void calcfs_init(FsBackend *b, FsAllocator *a) {
     fs.fd = -1;
-    for (unsigned i = 0; i < 2; ++i) resident_remove(scratch_paths[i]);     /* left by a reset */
+    for (unsigned i = 0; i < 2; ++i) remove(scratch_paths[i]);     /* left by a reset */
     FsBackend be = { NULL, list, read_at, read_done, create, write_all, close_h, mk, rm, ul, rn, now, space,
                      scratch_open, scratch_io, scratch_close };
     *b = be;
     a->alloc = alloc;
     a->free = release;
-    return true;
 }

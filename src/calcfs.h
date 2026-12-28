@@ -7,7 +7,7 @@
 #include "fs.h"
 
 /* Fails if the needed OS entries are not available. */
-bool calcfs_init(FsBackend *backend, FsAllocator *alloc);
+void calcfs_init(FsBackend *backend, FsAllocator *alloc);
 
 /* Folder the backend shows as "/": "" for the whole calculator, or a folder
    such as "/documents". */

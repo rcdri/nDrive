@@ -18,17 +18,16 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "build_id.h"
 #include "calcfs.h"
+#include "layer.h"
 #include "msc.h"
 #include "mtp.h"
 #include "notify.h"
-#include "resident.h"
 #include "usbbg.h"
 #include "usbhook.h"
 #include "vfat.h"
 
-#define NDRIVE_ID 0x4e445256u          /* 'NDRV' */
+#define VERSION "2.0.0"
 #define CONFIG "/documents/ndless/ndrive.cfg.tns"
 #define DEVADDR (*(volatile uint32_t *)0xb0000104u)
 
@@ -84,11 +83,7 @@ static Service *svc;
    needed: the browser reads them whenever it is opened. (A document that is
    announced gets into the browser's list without this, too.) */
 static void refresh_os(void) {
-    void (*home)(void) = resident_native(e_refresh_homescr);
-    void (*browser)(int) = resident_native(e_refresh_docbrowser);
-    if (!home || !browser || !notify_browser_to_refresh()) return;
-    home();
-    browser(0x1b5a);
+    if (notify_browser_to_refresh()) layer_refresh_browser();
 }
 
 /* No stdio in OS callbacks: it can end up in Ndless's malloc. */
@@ -120,25 +115,12 @@ static bool link_up(void) {
     return usbhook.configured && usbhook_vbus();
 }
 
-static void utf16(uint16_t *out, const char *in, unsigned max) {
-    unsigned i = 0;
-    for (; in[i] && i + 1 < max; ++i) out[i] = (uint8_t)in[i];
-    out[i] = 0;
-}
-
-static unsigned ask(const char *title, const char *text, const char *first, const char *second) {
-    static uint16_t t[20], m[240], a[24], b[24];
-    utf16(t, title, 20);
-    utf16(m, text, 240);
-    utf16(a, first, 24);
-    utf16(b, second, 24);
-    unsigned pending;
-    return resident_question(t, m, a, b, &pending);
-}
-
 /* An error is shown first: the OS closes a dialog when the message comes. */
+/* TI-OS's own routines wait for room in its queue when they send an event, and the event task must not wait for itself. */
+static bool event_room(void) { unsigned room; layer_waiting(&room); return room >= 16; }
+
 static bool can_announce(const Service *s) {
-    return !s->problem && notify_os_free() && resident_event_room();
+    return !s->problem && notify_os_free() && event_room();
 }
 
 /* Refresh the OS's file browser and announce a document the way the TI link
@@ -157,7 +139,7 @@ static void announce(Service *s, const char *path) {
 static void status_dialog(Service *s);
 
 static void problem_dialog(Service *s) {
-    if (ask("nDrive", s->error, "OK", "Status") == 2) status_dialog(s);
+    if (layer_ask("nDrive", s->error, "OK", "Status") == 2) status_dialog(s);
 }
 
 /* ============================================================== MTP mode */
@@ -176,7 +158,7 @@ static uint32_t changes(const Service *s) {
 static void mtp_serve(Service *s, unsigned budget_ms) {
     if (usbbg_pending()) {
         usbbg_service(s->mtp, &s->st, 80, budget_ms);
-        resident_keep_awake();          /* no automatic power-down in the middle of a transfer */
+        layer_keep_awake();          /* no automatic power-down in the middle of a transfer */
     }
     uint32_t c = changes(s);
     if (c != s->seen_changes) { s->seen_changes = c; s->ui_pending = 1; }
@@ -255,7 +237,7 @@ static uint32_t calc_signature(void) {
     c.path[0] = 0;
     sig_dir(&c);
     uint64_t total;
-    if (!resident_free_space(&total, &svc->free_seen)) svc->free_seen = 0;
+    if (!layer_storage(&total, &svc->free_seen)) svc->free_seen = 0;
     svc->last_list = usb_millis();
     uint32_t took = svc->last_list - t0;
     svc->scan_every = took * 25u > SCAN_EVERY_MS ? took * 25u : SCAN_EVERY_MS;
@@ -280,7 +262,7 @@ static uint32_t overlay_budget(void) {
    the drive can take about half of what is free on the calculator. */
 static uint32_t drive_free(const Service *s) {
     uint64_t total, avail;
-    if (!resident_free_space(&total, &avail)) return VFAT_FREE_UNKNOWN;     /* RAM only */
+    if (!layer_storage(&total, &avail)) return VFAT_FREE_UNKNOWN;     /* RAM only */
     uint64_t reserve = 4u << 20;
     avail = avail > reserve ? avail - reserve : 0;
     uint64_t f = (avail + s->budget) / 2u;
@@ -322,7 +304,7 @@ static bool confirm_deletes(void *user, unsigned deleted, unsigned total) {
     cat(text, " of ");
     num(text, total);
     cat(text, " files on the NSPIRE drive.\nDelete them on the calculator too?");
-    return ask("nDrive", text, "Delete", "Keep") == 1;
+    return layer_ask("nDrive", text, "Delete", "Keep") == 1;
 }
 
 static void drive_serve(Service *s, unsigned budget_ms) {
@@ -333,7 +315,7 @@ static void drive_serve(Service *s, unsigned budget_ms) {
         uint32_t before = s->st.last_write_ms;
         usbbg_drive_service(&s->msc, &s->st, 80, budget_ms);
         if (s->st.last_write_ms != before) s->writer_gone = 0;
-        resident_keep_awake();
+        layer_keep_awake();
     }
 }
 
@@ -452,7 +434,7 @@ static void drive_work(Service *s) {
            free tells at once whether some have come or gone; for what does not
            show there (another name) they are all listed now and then. */
         uint64_t total, avail = 0;
-        if (!resident_free_space(&total, &avail)) avail = 0;
+        if (!layer_storage(&total, &avail)) avail = 0;
         if (!s->calc_changed && (avail != s->free_seen || now - s->last_list > s->scan_every) &&
             calc_signature() != s->calc_sig) s->calc_changed = 1;
         s->last_scan = usb_millis();
@@ -507,9 +489,10 @@ static void work(Service *s) {
     s->busy = 0;
 }
 
-static void reentry(void) {
-    /* Inside a dialog we opened (Document Received, a question): keep serving
-       the computer, and in drive mode keep saving what it writes. */
+static void nested(void) {
+    /* Inside a dialog we opened (Document Received, a question), or while another
+       program has the screen: keep serving the computer, and in drive mode keep
+       saving what it writes. */
     Service *s = svc;
     if (!s || !s->ready) return;
     if (!s->drive) { mtp_serve(s, 300); return; }
@@ -564,12 +547,12 @@ static void options_dialog(Service *s) {
     text[0] = 0;
     cat(text, "How should the calculator appear on a computer?\n\nNow: ");
     cat(text, s->drive ? "USB drive." : "MTP device (like a phone).");
-    unsigned c = ask("nDrive options", text, "MTP device", "USB drive");
+    int c = layer_ask("nDrive options", text, "MTP device", "USB drive");
     if (c == 1) drive = 0; else if (c == 2) drive = 1;
     text[0] = 0;
     cat(text, "What should the computer see?\n\nNow: ");
     cat(text, s->docs_only ? "My Documents only." : "the whole calculator.");
-    c = ask("nDrive options", text, "Whole calculator", "My Documents");
+    c = layer_ask("nDrive options", text, "Whole calculator", "My Documents");
     if (c == 1) docs = 0; else if (c == 2) docs = 1;
     if (drive == s->drive && docs == s->docs_only) return;
     /* Save first what the computer wrote to the drive. */
@@ -579,7 +562,7 @@ static void options_dialog(Service *s) {
     const char *error = apply_settings(s);
     save_config(s);
     usbhook_reconnect();                /* the computer starts again with the new device */
-    if (error) ask("nDrive", error, "OK", "OK");
+    if (error) layer_ask("nDrive", error, "OK", "OK");
 }
 
 static void status_dialog(Service *s) {
@@ -641,13 +624,7 @@ static void status_dialog(Service *s) {
         cat(text, " ms "); num(text, u->fail_ms);
         cat(text, " polls "); num(text, u->fail_polls);
     }
-    static uint16_t t[16], msg[700], ok[16], more[16];
-    utf16(t, "nDrive", 16);
-    utf16(msg, text, 700);
-    utf16(ok, "OK", 16);
-    utf16(more, "Options", 16);
-    unsigned pending;
-    if (resident_question(t, msg, ok, more, &pending) == 2) options_dialog(s);
+    if (layer_ask("nDrive", text, "OK", "Options") == 2) options_dialog(s);
 }
 
 /* ------------------------------------------------------------ callbacks */
@@ -660,8 +637,7 @@ static bool idle_unplugged(const Service *s) {
            !(s->drive && vfat_dirty(s->vfat));
 }
 
-static bool service_tick(void *data) {
-    Service *s = data;
+static bool service_due(Service *s) {
     ++s->ticks;
     if (!s->ready) return false;
     if (idle_unplugged(s)) return false;
@@ -669,30 +645,39 @@ static bool service_tick(void *data) {
     return s->drive ? drive_tick(s) : mtp_tick(s);
 }
 
-static void service_event(void *data, struct s_ns_event *event) {
-    Service *s = data;
+/* In TI-OS's event task */
+static volatile bool called;
+static void serve(void *unused) {
+    (void)unused;
+    called = false;
+    notify_stack((uintptr_t)__builtin_frame_address(0));
+    if (svc->ready && !svc->busy && !idle_unplugged(svc)) work(svc);
+}
+
+/* In nDrive's own task */
+static void service_tick(void) {
+    /* Whether TI-OS is free is only seen in its event task: with something to tell the user, look there now and then */
+    bool look = svc->ready && !svc->busy && (svc->ui_pending || svc->problem) && !notify_os_free() && svc->ticks % 5 == 0;
+    if (!service_due(svc) && !look) return;
+    if (!called && layer_call(serve, NULL)) called = true;
+    else layer_wake();                  /* it waits behind a dialog or another program's screen: nested() then */
+}
+
+static bool service_event(struct s_ns_event *event) {
+    Service *s = svc;
     ++s->events;
     notify_stack((uintptr_t)__builtin_frame_address(0));
-    if (!s->ready || s->busy) return;
+    if (!s->ready || s->busy) return false;
     bool hotkey = event->type == 8 && (event->modifiers & 4) &&
                   (event->ascii == 'u' || event->ascii == 'U' || event->ascii == 0x15);
-    if (hotkey && notify_os_free()) {
-        event->type = 0;
-        s->busy = 1;
-        status_dialog(s);
-        s->busy = 0;
-        return;
-    }
-    if (idle_unplugged(s)) return;
-    work(s);
+    if (!hotkey || !notify_os_free()) return false;
+    s->busy = 1;
+    status_dialog(s);
+    s->busy = 0;
+    return true;
 }
 
 /* -------------------------------------------------------------- install */
-
-static bool cx2_os(void) {
-    uint32_t marker = *(volatile uint32_t *)0x10000020u;
-    return marker == 0x10429ec0u || marker == 0x1042aee0u || marker == 0x1042a600u;
-}
 
 /* Settings file: "notify=on|off" and optionally "dma=big" (long DMA transfers,
    faster; the default sends one USB packet per DMA). */
@@ -706,14 +691,8 @@ static bool config_has(const char *what) {
     return strstr(text, what) != NULL;
 }
 
-static int load_notify(void) {
-    return !config_has("notify=off");
-}
-
-
 static const char *start_service(Service *s) {
-    svc = s;
-    if (!calcfs_init(&s->be, &s->mem)) return "This OS is not supported.";
+    calcfs_init(&s->be, &s->mem);
     s->mtp = mtp_create(&s->be, &s->mem, received, s);
     if (!s->mtp) return "Not enough memory.";
     const char *warning = apply_settings(s);
@@ -721,7 +700,6 @@ static const char *start_service(Service *s) {
     usb_clock_calibrate();
     const char *err = usbhook_install();
     if (err) return err;
-    resident_set_reentry(reentry);
     s->seen_activity = usbhook.activity - 1u;   /* look at the link once */
     s->magic = 0x4b54444e;
     s->ready = 1;
@@ -730,46 +708,44 @@ static const char *start_service(Service *s) {
     return warning;
 }
 
+static const char *start_error;
+static void start(void) {
+    Service *s = svc = &storage;
+    s->notify = !config_has("notify=off");
+    s->docs_only = config_has("root=documents");
+    s->drive = config_has("mode=drive");
+    s->big_dma = config_has("dma=big");
+    usb_set_small_dma(!s->big_dma);
+    s->busy = 1;
+    start_error = start_service(s);
+    s->busy = 0;
+}
+
+/* The user has opened ndrive.tns, for the first time or again */
+static void opened(void) {
+    Service *s = svc;
+    if (s->busy) return;
+    s->busy = 1;
+    if (start_error) layer_ask("nDrive", start_error, "OK", "OK");
+    start_error = NULL;
+    for (;;) {
+        static char text[500];
+        text[0] = 0;
+        cat(text, s->ready ? "nDrive is running." : "nDrive is not running.");
+        cat(text, "\n\nThe calculator shows up on a computer as ");
+        cat(text, s->drive ? "a USB drive" : "an MTP device (like a phone)");
+        cat(text, " and still works with the TI link at the same time. ctrl then U shows the status and the options "
+                  "(MTP or USB drive; whole calculator or My Documents).\n\n"
+                  "Put ndrive.tns in /ndless/startup to start it with the calculator.");
+        if (layer_ask("nDrive", text, "OK", s->notify ? "Notifications: on" : "Notifications: off") != 2) break;
+        s->notify = !s->notify;
+        save_config(s);
+    }
+    s->busy = 0;
+}
+
 int main(void) {
-    if (!cx2_os()) {
-        if (!nl_isstartup()) show_msgbox("nDrive", "nDrive needs a TI-Nspire CX II (CAS / -T) with OS 6.4.0.74.");
-        return 1;
-    }
-    bool fresh = false;
-    const char *error = NULL;
-    Service *s = resident_install(NDRIVE_ID, NDRIVE_BUILD_ID, &storage, sizeof(storage),
-                                  service_tick, service_event, &fresh, &error);
-    if (!s) {
-        if (!nl_isstartup()) show_msgbox("nDrive", error ? error : "Install failed.");
-        return 1;
-    }
-    svc = s;
-    if (fresh) {
-        s->notify = load_notify();
-        s->docs_only = config_has("root=documents");
-        s->drive = config_has("mode=drive");
-        s->big_dma = config_has("dma=big");
-        usb_set_small_dma(!s->big_dma);
-        s->busy = 1;
-        error = start_service(s);
-        s->busy = 0;
-        if (error && !nl_isstartup()) show_msgbox("nDrive", error);
-    }
-    if (!nl_isstartup()) {
-        for (;;) {
-            char text[400];
-            sprintf(text, "%s\n\nThe calculator shows up on a computer as %s and still works with "
-                    "the TI link at the same time. ctrl then U shows the status and the options "
-                    "(MTP or USB drive; whole calculator or My Documents).\n\n"
-                    "Put ndrive.tns in /ndless/startup to start it with the calculator.",
-                    s->ready ? "nDrive is running." : "nDrive is not running.",
-                    s->drive ? "a USB drive" : "an MTP device (like a phone)");
-            int choice = show_msgbox_2b("nDrive", text, "OK",
-                                        s->notify ? "Notifications: on" : "Notifications: off");
-            if (choice == 2) { s->notify = !s->notify; save_config(s); continue; }
-            break;
-        }
-    }
-    if (fresh) _exit(0);        /* keep the resident image as it is */
-    return 0;
+    static const LayerApp app = { .id = LAYER_ID('N', 'D', 'R', 'V'), .name = "nDrive", .version = VERSION, .start = start, .open = opened,
+                                  .event = service_event, .tick = service_tick, .tick_ms = 50, .nested = nested, .stays = true };
+    return layer_main(&app);
 }

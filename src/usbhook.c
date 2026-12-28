@@ -5,7 +5,7 @@
 
 #include <string.h>
 
-#include "resident.h"
+#include "layer.h"
 #include "usbbg.h"
 
 #define USB_BASE 0xb0000000u
@@ -28,7 +28,21 @@ static uint8_t ep0_buf[64] __attribute__((aligned(32)));
 
 extern void usbhook_read_gate(void);
 extern void usbhook_write_gate(void);
-extern int resident_publish(volatile uint32_t *, uint32_t *, uint32_t, uint32_t);
+
+/* A jump to TO in place of two instructions of TI-OS's, if they are what they should be */
+static bool divert(volatile uint32_t *at, const void *to, uint32_t first, uint32_t second) {
+    uint32_t mask = layer_lock();
+    bool same = at[0] == first && at[1] == second;
+    if (same) {
+        at[1] = (uint32_t)(uintptr_t)to;
+        at[0] = 0xe51ff004u;                        /* ldr pc, [pc, #-4] */
+        for (unsigned i = 0; i < 2; ++i) __asm__ volatile("mcr p15, 0, %0, c7, c10, 1" ::"r"(at + i) : "memory");
+        __asm__ volatile("mcr p15, 0, %0, c7, c10, 4" ::"r"(0) : "memory");
+        for (unsigned i = 0; i < 2; ++i) __asm__ volatile("mcr p15, 0, %0, c7, c5, 1" ::"r"(at + i) : "memory");
+    }
+    layer_unlock(mask);
+    return same;
+}
 
 /* MTP interface appended to the OS's configuration descriptor: still-image
    class (PTP), bulk IN/OUT plus the interrupt endpoint the class requires
@@ -292,11 +306,11 @@ const char *usbhook_install(void) {
     write_entry = block + 15;
     /* Hooks are only safe while the OS has not configured anything yet or
        with our EP2 bits applied right away: apply them now. */
-    if (!resident_publish(write_entry, (uint32_t *)(uintptr_t)usbhook_write_gate, 0xe5903008u, 0xe7812003u))
+    if (!divert(write_entry, (const void *)(uintptr_t)usbhook_write_gate, 0xe5903008u, 0xe7812003u))
         return "OS USB write helper changed";
-    if (!resident_publish(read_entry, (uint32_t *)(uintptr_t)usbhook_read_gate, 0xe5903008u, 0xe7910003u))
+    if (!divert(read_entry, (const void *)(uintptr_t)usbhook_read_gate, 0xe5903008u, 0xe7910003u))
         return "OS USB read helper changed";
-    unsigned mask = resident_lock();
+    uint32_t mask = layer_lock();
     REG(0x138) |= OUR_GISR1;
     REG(0x32c) |= OUR_DMA;
     REG(0x1a8) = (REG(0x1a8) & 0xffffu) | 0x12u << 24 | 0x02u << 16;
@@ -304,7 +318,7 @@ const char *usbhook_install(void) {
     REG(0x1a0) = (REG(0x1a0) & 0xffu) | 0x2300u | (mtp_mode ? 0x220000u : 0u);
     ep2_setup();
     usbhook.configured = (REG(0x104) & 0x80) != 0;
-    resident_unlock(mask);
+    layer_unlock(mask);
     return NULL;
 }
 
