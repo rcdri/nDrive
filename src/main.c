@@ -65,10 +65,13 @@ typedef struct {
     uint32_t budget;                    /* RAM for what the computer writes */
     uint32_t calc_sig;                  /* the files as the drive shows them */
     uint32_t last_scan, last_sync_try, syncs, refreshes;
+    uint32_t scan_every, last_list;     /* ms between two lists of all the files: with many it takes TI-OS seconds */
+    uint64_t free_seen;                 /* what was free after the last one */
     int calc_changed;
     int sync_fails;                     /* consecutive saves that could not run */
     uint32_t fail_write_ms;             /* last host write at the last failure */
     int deferred;                       /* a save needs a question: not inside a dialog */
+    int writer_gone;                    /* the cable has been out since the computer last wrote something */
 } Service;
 
 static Service storage;
@@ -76,11 +79,16 @@ static Service *svc;
 
 /* ------------------------------------------------------------------- UI */
 
+/* To the home screen and back to the file browser, which reads the folders again
+   then. In any other view that would take the user away from there, and it is not
+   needed: the browser reads them whenever it is opened. (A document that is
+   announced gets into the browser's list without this, too.) */
 static void refresh_os(void) {
     void (*home)(void) = resident_native(e_refresh_homescr);
     void (*browser)(int) = resident_native(e_refresh_docbrowser);
-    if (home) home();
-    if (browser) browser(0x1b5a);
+    if (!home || !browser || !notify_browser_to_refresh()) return;
+    home();
+    browser(0x1b5a);
 }
 
 /* No stdio in OS callbacks: it can end up in Ndless's malloc. */
@@ -128,7 +136,12 @@ static unsigned ask(const char *title, const char *text, const char *first, cons
     return resident_question(t, m, a, b, &pending);
 }
 
-/* Refresh the OS's file views and announce a document the way the TI link
+/* An error is shown first: the OS closes a dialog when the message comes. */
+static bool can_announce(const Service *s) {
+    return !s->problem && notify_os_free() && resident_event_room();
+}
+
+/* Refresh the OS's file browser and announce a document the way the TI link
    does. path is as the current mode sees it (inside My Documents if only that
    is shown). */
 static void announce(Service *s, const char *path) {
@@ -170,14 +183,15 @@ static void mtp_serve(Service *s, unsigned budget_ms) {
 }
 
 static bool announce_due(const Service *s, uint32_t now) {
-    return s->ui_pending && !mtp_receiving(s->mtp) && now - s->st.last_activity_ms > QUIET_MS;
+    return s->ui_pending && !mtp_receiving(s->mtp) && now - s->st.last_activity_ms > QUIET_MS &&
+           can_announce(s);
 }
 
 static void mtp_work(Service *s) {
     mtp_serve(s, 1500);
     /* The computer has finished for now: show what changed, and announce the
-       last document that arrived. While that box is open the transfers go on
-       (see reentry). */
+       last document that arrived. (Should that box be open inside this call,
+       see notify.c, the transfers go on: reentry.) */
     while (announce_due(s, usb_millis())) {
         static char path[FS_PATH_MAX];
         s->ui_pending = 0;
@@ -235,10 +249,16 @@ static int sig_dir(SigCtx *c) {
 /* The OS lists in a stable order, which is enough for a change check. */
 static uint32_t calc_signature(void) {
     static SigCtx c;
+    uint32_t t0 = usb_millis();
     c.h = 2166136261u;
     c.depth = 0;
     c.path[0] = 0;
     sig_dir(&c);
+    uint64_t total;
+    if (!resident_free_space(&total, &svc->free_seen)) svc->free_seen = 0;
+    svc->last_list = usb_millis();
+    uint32_t took = svc->last_list - t0;
+    svc->scan_every = took * 25u > SCAN_EVERY_MS ? took * 25u : SCAN_EVERY_MS;
     return c.h;
 }
 
@@ -260,10 +280,11 @@ static uint32_t overlay_budget(void) {
    the drive can take about half of what is free on the calculator. */
 static uint32_t drive_free(const Service *s) {
     uint64_t total, avail;
-    if (!resident_free_space(&total, &avail)) return 0;         /* RAM only */
+    if (!resident_free_space(&total, &avail)) return VFAT_FREE_UNKNOWN;     /* RAM only */
     uint64_t reserve = 4u << 20;
     avail = avail > reserve ? avail - reserve : 0;
     uint64_t f = (avail + s->budget) / 2u;
+    if (f > avail) f = avail;                   /* less than RAM could take */
     if (f > (1900u << 20)) f = 1900u << 20;
     return (uint32_t)f;
 }
@@ -279,17 +300,18 @@ static bool open_volume(Vfat **out) {
 }
 
 /* Calculator-side changes: give the computer a fresh medium. */
-static void refresh_volume(Service *s) {
+static bool refresh_volume(Service *s) {
     Vfat *nv;
     uint32_t sig = calc_signature();
-    if (!open_volume(&nv)) return;
+    if (!open_volume(&nv)) return false;
     Vfat *old = s->vfat;
     s->vfat = nv;
     msc_set_volume(&s->msc, nv);
     vfat_close(old);
     s->calc_sig = sig;
-    s->calc_changed = 0;
+    s->calc_changed = s->sync_fails = 0;
     ++s->refreshes;
+    return true;
 }
 
 static bool confirm_deletes(void *user, unsigned deleted, unsigned total) {
@@ -308,7 +330,9 @@ static void drive_serve(Service *s, unsigned budget_ms) {
        instead of getting no answer. */
     s->msc.busy = s->syncing != 0;
     if (usbbg_drive_pending()) {
+        uint32_t before = s->st.last_write_ms;
         usbbg_drive_service(&s->msc, &s->st, 80, budget_ms);
+        if (s->st.last_write_ms != before) s->writer_gone = 0;
         resident_keep_awake();
     }
 }
@@ -328,12 +352,13 @@ static bool defer_deletes(void *user, unsigned deleted, unsigned total) {
 static bool sync_due(const Service *s, uint32_t now) {
     if (!vfat_dirty(s->vfat) || now - s->st.last_write_ms <= SYNC_QUIET_MS ||
         now - s->st.last_command_ms <= 300) return false;
-    /* After a failed save: when the computer has written again, else every 15 s. */
-    if (s->sync_fails && s->st.last_write_ms == s->fail_write_ms) return now - s->last_sync_try > 15000;
+    /* After a failed save: when the computer has written again or is gone, else every 15 s. */
+    if (s->sync_fails && s->st.last_write_ms == s->fail_write_ms && (s->sync_fails >= 3 || !s->writer_gone))
+        return now - s->last_sync_try > 15000;
     return now - s->last_sync_try > 1000;
 }
 
-/* nested: called from inside a dialog nDrive opened (no UI of its own). */
+/* nested: called from inside a dialog, nDrive's or the OS's (no UI of its own). */
 static void do_sync(Service *s, bool nested) {
     VfatSyncHooks hooks = { nested ? defer_deletes : confirm_deletes, sync_progress, NULL };
     static VfatReport rep;
@@ -349,28 +374,37 @@ static void do_sync(Service *s, bool nested) {
         refresh_volume(s);
         return;
     }
+    bool changed = rep.files_written || rep.files_moved || rep.files_deleted ||
+                   rep.dirs_created || rep.dirs_removed;
     if (r != VFAT_OK) {
+        if (r == VFAT_INCOMPLETE) {             /* all the rest has been saved */
+            s->calc_sig = calc_signature();
+            if (changed) s->ui_pending = 1;
+            if (rep.last_written[0]) strcpy(s->note, rep.last_written);
+        }
         /* Usually the computer is half-way through writing; it may also have
            formatted the drive with something other than FAT. */
         s->fail_write_ms = s->st.last_write_ms;
-        if (++s->sync_fails < 3) return;
-        const char *why = r == VFAT_NO_MEMORY ? "not enough memory." : "the drive's file system cannot be read.";
-        if (!link_up()) {
-            /* Nothing more can arrive: drop the changes instead of trying forever. */
-            set_error(s, "The last changes from the computer were not saved: ", why);
-            s->sync_fails = 0;
-            s->problem = 1;
-            refresh_volume(s);
+        if (s->sync_fails < 100) ++s->sync_fails;
+        if (r != VFAT_NO_MEMORY && s->writer_gone) {
+            /* Nothing more can arrive, also when a computer is there again by
+               now: drop the changes instead of trying forever. (One that only
+               resets the port, because the calculator has not answered for a
+               while, goes on afterwards.) */
+            if (s->sync_fails <= 3) {
+                set_error(s, "The last changes from the computer were not saved: ", "they had not all arrived.");
+                s->problem = 1;
+            }
+            if (!refresh_volume(s)) s->sync_fails = 3;
         } else if (s->sync_fails == 3) {
-            set_error(s, "Changes from the computer cannot be saved: ", why);
+            set_error(s, "Changes from the computer cannot be saved: ", r == VFAT_NO_MEMORY ? "not enough memory." :
+                      r == VFAT_INCOMPLETE ? "they have not all arrived." : "the drive's file system cannot be read.");
             s->problem = 1;
         }
         return;
     }
     s->sync_fails = 0;
     ++s->syncs;
-    bool changed = rep.files_written || rep.files_moved || rep.files_deleted ||
-                   rep.dirs_created || rep.dirs_removed;
     if (rep.errors) {
         /* e.g. calculator storage full. Show the computer what is really there. */
         set_error(s, "Some files from the computer were not saved. ", rep.first_error);
@@ -379,7 +413,7 @@ static void do_sync(Service *s, bool nested) {
     }
     s->calc_sig = calc_signature();
     if (!changed) return;
-    if (nested) {
+    if (nested || !can_announce(s)) {
         s->ui_pending = 1;
         if (rep.last_written[0]) strcpy(s->note, rep.last_written);
         return;
@@ -391,10 +425,10 @@ static void do_sync(Service *s, bool nested) {
 static void drive_work(Service *s) {
     drive_serve(s, 1500);
     uint32_t now = usb_millis();
-    s->deferred = 0;
-    if (sync_due(s, now)) do_sync(s, false);
-    /* Saved while one of our dialogs was open: announce it now. */
-    while (s->ui_pending) {
+    if (notify_os_free()) s->deferred = 0;
+    if (!s->deferred && sync_due(s, now)) do_sync(s, !notify_os_free());
+    /* Saved while a dialog was open: announce it now. */
+    while (s->ui_pending && can_announce(s)) {
         static char path[FS_PATH_MAX];
         s->ui_pending = 0;
         strcpy(path, s->note);
@@ -407,31 +441,48 @@ static void drive_work(Service *s) {
        unplugged and offer the computer a fresh medium right away. */
     int link = link_up();
     if (!link) s->seen_activity = usbhook.activity; /* back to the idle fast path */
+    if (!link || calcfs_left_open()) s->be.read_done(s->be.ctx);
     if (link != s->connected) {
         s->connected = link;
         s->last_scan = now;
-        if (s->connected && !vfat_dirty(s->vfat) && (s->calc_changed || calc_signature() != s->calc_sig))
-            refresh_volume(s);
+        if (s->connected && !vfat_dirty(s->vfat) && !vfat_grown(s->vfat) &&
+            (s->calc_changed || calc_signature() != s->calc_sig)) refresh_volume(s);
     } else if (s->connected && now - s->last_scan > SCAN_EVERY_MS) {
-        s->last_scan = now;
-        if (!s->calc_changed && calc_signature() != s->calc_sig) s->calc_changed = 1;
+        /* Nothing else goes on while TI-OS lists hundreds of files. How much is
+           free tells at once whether some have come or gone; for what does not
+           show there (another name) they are all listed now and then. */
+        uint64_t total, avail = 0;
+        if (!resident_free_space(&total, &avail)) avail = 0;
+        if (!s->calc_changed && (avail != s->free_seen || now - s->last_list > s->scan_every) &&
+            calc_signature() != s->calc_sig) s->calc_changed = 1;
+        s->last_scan = usb_millis();
     }
     /* Changed on the calculator (TI link, the user, a program): offer the
        computer a fresh medium once it has nothing pending. */
     if (s->calc_changed && !vfat_dirty(s->vfat) && now - s->st.last_command_ms > REFRESH_IDLE_MS)
         refresh_volume(s);
+    /* The cable has come out since the computer wrote: the memory goes back,
+       and the next computer gets to see the files as they are, not as far as
+       the first one had got. */
+    else if (!vfat_dirty(s->vfat) && vfat_grown(s->vfat) && s->writer_gone) {
+        if (link) s->writer_gone = 0;                   /* one try will do */
+        refresh_volume(s);
+    }
     /* Give RAM and the scratch file back after big transfers. */
-    else if (!vfat_dirty(s->vfat) && vfat_written_blocks(s->vfat) * VFAT_BLOCK > s->budget / 2 &&
+    else if (!vfat_dirty(s->vfat) && vfat_grown(s->vfat) > s->budget / 2 &&
              now - s->st.last_command_ms > 10000)
         refresh_volume(s);
 }
 
 static bool drive_tick(Service *s) {
     uint32_t now = usb_millis();
+    if (!usbhook_vbus()) s->writer_gone = 1;
     if (usbbg_drive_pending()) return true;
     /* Inside one of our dialogs: only serving and saving go on. */
     if (s->busy) return !s->syncing && !s->deferred && sync_due(s, now);
-    if (sync_due(s, now) || s->ui_pending) return true;
+    if (calcfs_left_open()) return true;
+    if (s->ui_pending && can_announce(s)) return true;
+    if ((notify_os_free() || !s->deferred) && sync_due(s, now)) return true;
     bool link = link_up();
     if (link != (s->connected != 0)) return true;
     if (!link) {
@@ -449,7 +500,7 @@ static bool drive_tick(Service *s) {
 static void work(Service *s) {
     s->busy = 1;
     if (s->drive) drive_work(s); else mtp_work(s);
-    if (s->problem) {
+    if (s->problem && notify_os_free()) {
         s->problem = 0;
         problem_dialog(s);
     }
@@ -614,17 +665,18 @@ static bool service_tick(void *data) {
     ++s->ticks;
     if (!s->ready) return false;
     if (idle_unplugged(s)) return false;
-    if (!s->busy && s->problem) return true;
+    if (!s->busy && s->problem && notify_os_free()) return true;
     return s->drive ? drive_tick(s) : mtp_tick(s);
 }
 
 static void service_event(void *data, struct s_ns_event *event) {
     Service *s = data;
     ++s->events;
+    notify_stack((uintptr_t)__builtin_frame_address(0));
     if (!s->ready || s->busy) return;
     bool hotkey = event->type == 8 && (event->modifiers & 4) &&
                   (event->ascii == 'u' || event->ascii == 'U' || event->ascii == 0x15);
-    if (hotkey) {
+    if (hotkey && notify_os_free()) {
         event->type = 0;
         s->busy = 1;
         status_dialog(s);

@@ -224,7 +224,12 @@ uint32_t msc_in(Msc *m, uint8_t *buf, uint32_t max) {
         m->lba += secs;
         m->reads += secs;
     } else {
-        memcpy(buf, m->reply + m->done, n);
+        /* There is more only for a host that has announced less than its READ is
+           about (status PHASE): it gets zeros, not what lies behind the reply. */
+        uint32_t left = m->done < sizeof(m->reply) ? sizeof(m->reply) - m->done : 0;
+        uint32_t k = n < left ? n : left;
+        memcpy(buf, m->reply + m->done, k);
+        memset(buf + k, 0, n - k);
     }
     m->done += n;
     return n;

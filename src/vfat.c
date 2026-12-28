@@ -14,6 +14,7 @@
 #define BAD16 0xfff7u
 #define ARENA_CHUNK 16384u
 #define COPY_CHUNK 16384u
+#define TRASH_MOST (512u << 10)         /* a larger file cannot be had back from the host's trash */
 
 typedef struct {
     uint32_t parent, child, next, last_child;
@@ -47,6 +48,9 @@ typedef struct {
     uint32_t sclust, size, chash;
     uint32_t node;      /* snapshot node backing its base data, or NONE */
     uint8_t is_dir, matched;
+    uint8_t keep;       /* no entry leads to it any more, but the host has not freed it either */
+    uint8_t stale;      /* and has written to it meanwhile */
+    uint8_t done;       /* deleted already in this sync, to make room */
 } Orig;
 
 typedef struct Chunk { struct Chunk *next; } Chunk;
@@ -58,6 +62,8 @@ typedef struct {
     uint32_t orig;      /* matched Orig index or NONE */
     uint8_t is_dir;
     uint8_t touched;    /* data written since the last sync */
+    uint8_t broken;     /* its cluster chain is not all there */
+    uint8_t ignored;    /* the host's own (a trash, an index): only its clusters matter */
     uint8_t failed;
     uint32_t temp;      /* temporary name id, 0 = none */
 } Final;
@@ -71,6 +77,7 @@ struct Vfat {
     Chunk *chunks;
     char *apos;
     size_t aleft;
+    uint32_t texts, texts_new;      /* bytes in all chunks; and how many of them there were when it was new */
     Run *runs;
     uint32_t nruns;
     uint32_t *by_dpath;     /* node indices sorted by display path */
@@ -81,6 +88,7 @@ struct Vfat {
     uint32_t root_len;
     uint32_t volid;
     uint32_t files;
+    uint32_t ngone;         /* nodes whose file is not on the calculator any more */
     /* overlay */
     OvEntry *ov;
     uint32_t ov_cap, ov_used, ov_max;
@@ -99,6 +107,9 @@ struct Vfat {
     Orig *origs;
     uint32_t norigs, ocap;
     uint32_t *orig_by_clus, *orig_by_path;
+    uint32_t icap;          /* entries there is room for in these two */
+    uint8_t *used;          /* one bit per cluster: some file or folder has it */
+    bool incomplete;        /* something of the last sync is still to come */
     Final *finals;
     uint32_t nfinals, fcap;
     uint8_t fat_cache[VFAT_SECTOR];
@@ -121,6 +132,7 @@ static char *arena(Vfat *v, size_t n) {
         if (!c) return NULL;
         c->next = v->chunks;
         v->chunks = c;
+        v->texts += (uint32_t)size;
         v->apos = (char *)(c + 1);
         v->aleft = size - sizeof(Chunk);
     }
@@ -361,7 +373,7 @@ static uint32_t dir_bytes(const Vfat *v, uint32_t i) {
     return slots * 32u;
 }
 
-static VfatResult layout(Vfat *v, uint32_t overlay_bytes, uint32_t free_bytes) {
+static VfatResult layout(Vfat *v, uint32_t overlay_bytes, uint32_t free_bytes, bool scratch) {
     uint32_t root_bytes = dir_bytes(v, ROOT_NODE);
     v->root_ents = 1024;
     while (v->root_ents * 32u < root_bytes + 128u * 32u) v->root_ents += 512;
@@ -371,7 +383,8 @@ static VfatResult layout(Vfat *v, uint32_t overlay_bytes, uint32_t free_bytes) {
        updates (metadata writes also land in the overlay). */
     uint32_t usable = overlay_bytes > (512u << 10) ? overlay_bytes - (512u << 10) : 0;
     usable -= usable / 16u;
-    if (free_bytes > usable) usable = free_bytes;       /* the rest goes to the scratch file */
+    /* What does not fit there goes to the scratch file. */
+    if (free_bytes != VFAT_FREE_UNKNOWN && (scratch || free_bytes < usable)) usable = free_bytes;
     for (v->spc = 8; v->spc <= 64; v->spc *= 2) {
         v->cs = v->spc * VFAT_SECTOR;
         uint32_t used = 0;
@@ -444,13 +457,32 @@ static bool sfn_char(uint32_t c) {
            (c && c < 0x80 && strchr("!#$%&'()-@^_`{}~", (int)c));
 }
 
-/* Windows-style "BASIS~N.EXT" alias, unique among the entries in dir[0..len). */
-static void make_sfn(const char *name, const uint8_t *dir, uint32_t len, uint8_t out[11]) {
+/* Is the alias one of the long names in the folder, too? A computer looks for either, and would find the wrong file. */
+static bool sfn_is_name(const Vfat *v, const Node *node, const uint8_t sfn[11]) {
+    char s[13];
+    unsigned n = 0;
+    for (unsigned i = 0; i < 8 && sfn[i] != ' '; ++i) s[n++] = (char)sfn[i];
+    if (sfn[8] != ' ') s[n++] = '.';
+    for (unsigned i = 8; i < 11 && sfn[i] != ' '; ++i) s[n++] = (char)sfn[i];
+    s[n] = 0;
+    for (uint32_t k = v->nodes[node->parent].child; k != NONE; k = v->nodes[k].next)
+        if (&v->nodes[k] != node && !ascii_casecmp(v->nodes[k].disp, s)) return true;
+    return false;
+}
+
+/* Windows-style "BASIS~N.EXT" alias, unique among the entries in dir[0..len)
+   and unlike the other long names. From the fifth of a kind on (and for all
+   names without a letter that it can have) it is "BAhash~N.EXT", so that a
+   folder with hundreds of them does not take minutes. */
+static void make_sfn(const Vfat *v, const Node *node, const uint8_t *dir, uint32_t len, uint8_t out[11]) {
+    const char *name = node->disp;
     char base[9] = "", ext[4] = "";
     unsigned nb = 0, ne = 0;
     const char *dot = strrchr(name, '.');
     if (dot == name) dot = NULL;
     const char *s = name;
+    uint32_t hash = 2166136261u;
+    for (const char *h = name; *h; ++h) hash = (hash ^ (uint8_t)*h) * 16777619u;
     while (*s && (!dot || s < dot)) {
         uint32_t c = utf8_next(&s);
         if (c >= 'a' && c <= 'z') c -= 32;
@@ -467,10 +499,16 @@ static void make_sfn(const char *name, const uint8_t *dir, uint32_t len, uint8_t
         }
     }
     if (!nb) base[nb++] = '_';
-    for (uint32_t n = 1; n < 1000000; ++n) {
+    for (uint32_t n = base[0] == '_' ? 5 : 1; n < 1000000; ++n) {
+        if (n >= 5) {
+            uint32_t h = hash + (n - 5) * 40503u;
+            nb = nb > 2 ? 2 : nb;
+            for (unsigned k = 0; k < 4; ++k) base[nb + k] = "0123456789ABCDEF"[h >> (12 - 4 * k) & 15];
+        }
+        unsigned all = n < 5 ? nb : nb + 4;
         char tail[9];
-        size_t tl = cat_u(tail, sizeof(tail), cat(tail, sizeof(tail), 0, "~"), n);
-        unsigned keep = nb + tl > 8 ? 8 - (unsigned)tl : nb;
+        size_t tl = cat_u(tail, sizeof(tail), cat(tail, sizeof(tail), 0, "~"), n < 5 ? n : 1);
+        unsigned keep = all + tl > 8 ? 8 - (unsigned)tl : all;
         memset(out, ' ', 11);
         memcpy(out, base, keep);
         memcpy(out + keep, tail, tl);
@@ -478,13 +516,13 @@ static void make_sfn(const char *name, const uint8_t *dir, uint32_t len, uint8_t
         bool used = false;
         for (uint32_t off = 0; off < len; off += 32)
             if (dir[off + 11] != 0x0f && !memcmp(dir + off, out, 11)) { used = true; break; }
-        if (!used) return;
+        if (!used && !sfn_is_name(v, node, out)) return;
     }
 }
 
-static uint32_t put_entry(uint8_t *dir, uint32_t len, const Node *n, uint32_t clus) {
+static uint32_t put_entry(const Vfat *v, uint8_t *dir, uint32_t len, const Node *n, uint32_t clus) {
     uint8_t sfn[11];
-    make_sfn(n->disp, dir, len, sfn);
+    make_sfn(v, n, dir, len, sfn);
     /* UTF-16 name */
     uint16_t u[260];
     uint32_t nu = 0;
@@ -561,7 +599,7 @@ static VfatResult directories(Vfat *v) {
             len = 64;
         }
         for (uint32_t k = n->child; k != NONE; k = v->nodes[k].next)
-            len = put_entry(d, len, &v->nodes[k], v->nodes[k].clus);
+            len = put_entry(v, d, len, &v->nodes[k], v->nodes[k].clus);
         if (i == ROOT_NODE) { v->root_data = d; v->root_len = len; }
         else { n->dir = d; n->dirlen = len; }
     }
@@ -607,10 +645,9 @@ VfatResult vfat_open(Vfat **out, const VfatBackend *backend, const VfatAllocator
     VfatResult r = scan(v);
     if (r == VFAT_OK) r = names(v);
     bool scratch = v->be.scratch_open && v->be.scratch_io && v->be.scratch_close;
-    if (!scratch) free_bytes = 0;
     v->swap_fd = -1;
     v->swap_cur = NONE;
-    if (r == VFAT_OK) r = layout(v, overlay_bytes, free_bytes);
+    if (r == VFAT_OK) r = layout(v, overlay_bytes, free_bytes, scratch);
     if (r == VFAT_OK) r = directories(v);
     if (r == VFAT_OK) r = index_paths(v);
     if (r == VFAT_OK) r = init_origs(v);
@@ -618,9 +655,9 @@ VfatResult vfat_open(Vfat **out, const VfatBackend *backend, const VfatAllocator
         v->ov_max = overlay_bytes / VFAT_BLOCK;
         /* Blocks the free space can take, plus room for FAT and directory updates. */
         uint32_t want = v->free_clusters * (v->cs / VFAT_BLOCK) + 2u * v->fat_secs / 8u + 512u;
-        if (scratch && want > v->ov_max) v->swap_max = want - v->ov_max;
+        if (scratch) v->swap_max = want;            /* all of them, should there be less RAM than that when they come */
         v->ov_cap = 64;
-        while (v->ov_cap < (v->ov_max + v->swap_max) * 2u) v->ov_cap *= 2;
+        while (v->ov_cap < (v->ov_max > want ? v->ov_max : want) * 2u) v->ov_cap *= 2;
         if (v->swap_max) {
             v->swap_buf = v->mem.alloc(VFAT_BLOCK);
             if (!v->swap_buf) r = VFAT_NO_MEMORY;
@@ -630,6 +667,7 @@ VfatResult vfat_open(Vfat **out, const VfatBackend *backend, const VfatAllocator
     }
     v->volid = (v->be.now ? v->be.now(v->be.ctx) : 0) ^ 0x4e445256u;
     if (r != VFAT_OK) { vfat_close(v); return r; }
+    v->texts_new = v->texts;
     *out = v;
     return VFAT_OK;
 }
@@ -657,8 +695,8 @@ void vfat_close(Vfat *v) {
 uint32_t vfat_sectors(const Vfat *v) { return v->disk_secs; }
 uint32_t vfat_file_count(const Vfat *v) { return v->files; }
 uint32_t vfat_free_bytes(const Vfat *v) { return v->free_clusters * v->cs; }
-bool vfat_dirty(const Vfat *v) { return v->dirty_blocks != 0; }
-uint32_t vfat_written_blocks(const Vfat *v) { return v->ov_used; }
+bool vfat_dirty(const Vfat *v) { return v->dirty_blocks != 0 || v->incomplete; }
+uint32_t vfat_grown(const Vfat *v) { return v->ov_used * VFAT_BLOCK + v->texts - v->texts_new; }
 
 /* --------------------------------------------------------------- overlay */
 
@@ -747,7 +785,7 @@ static VfatResult ov_put(Vfat *v, uint32_t lba, const uint8_t *sector, OvEntry *
         uint8_t *data = v->ram_used < v->ov_max ? block_alloc(v) : NULL;
         uint32_t slot = 0;
         if (!data) {
-            if (v->swap_failed || v->swap_used >= v->swap_max) return VFAT_NO_SPACE;
+            if (v->swap_failed || v->ram_used + v->swap_used >= v->swap_max) return VFAT_NO_SPACE;
             if (v->swap_fd < 0) {
                 v->swap_fd = v->be.scratch_open(v->be.ctx);
                 if (v->swap_fd < 0) { v->swap_failed = true; return VFAT_NO_SPACE; }
@@ -939,32 +977,64 @@ static uint32_t clus_lba(const Vfat *v, uint32_t c) {
 
 static uint32_t mix(uint32_t h, uint32_t c) { return (h ^ c) * 16777619u; }
 
-/* Hash of a cluster chain; also reports whether any data sector up to size
-   was written by the host since the last sync. */
-static uint32_t chain_hash(Vfat *v, uint32_t c, uint32_t size, uint8_t *touched) {
+/* Hash of a cluster chain, 0 if it does not end as it should (a freed one, or
+   one that has not arrived yet). For a file or folder of the volume (f) also:
+   has the host written any data sector up to size since the last sync, and is
+   the chain as long as that? Its clusters are marked as used. */
+static uint32_t chain_hash(Vfat *v, uint32_t c, uint32_t size, Final *f) {
     uint32_t h = 2166136261u, secs = (size + VFAT_SECTOR - 1) / VFAT_SECTOR;
-    if (touched) *touched = 0;
+    bool end = false;
     for (uint32_t k = 0; c >= 2 && c < v->clusters + 2 && k <= v->clusters; ++k) {
         h = mix(h, c);
-        if (touched && secs) {
+        if (f) {
+            v->used[c / 8] |= (uint8_t)(1u << (c % 8));
             for (uint32_t s = 0; s < v->spc && secs; ++s, --secs) {
                 uint32_t lba = clus_lba(v, c) + s;
                 bool found;
                 OvEntry *e = v->ov_used ? ov_find(v, lba / 8u, &found) : NULL;
-                if (e && found && (e->dirty & (1u << (lba % 8u)))) *touched = 1;
+                if (e && found && (e->dirty & (1u << (lba % 8u)))) f->touched = 1;
             }
         }
         uint32_t next = fat_next(v, c);
-        if (next >= 0xfff8) break;
+        if (next >= 0xfff8) { end = true; break; }
         c = next;
     }
-    return h;
+    if (f) f->broken = !end || secs;
+    return end ? h | 1u : 0;
+}
+
+static bool is_used(const Vfat *v, uint32_t c) { return v->used[c / 8] & (1u << (c % 8)); }
+static bool is_cluster(const Vfat *v, uint32_t c) { return c >= 2 && c < v->clusters + 2; }
+
+/* Nothing in the volume leads to an original any more. When the host deletes
+   it, it frees its clusters. If they are still taken, and by nobody else, only
+   a part of what the host does has arrived: it is moving the file and the new
+   entry is still to come, or freeing it is. */
+static bool in_transit(Vfat *v, Orig *o, bool waiting) {
+    if (!is_cluster(v, o->sclust)) return false;
+    if (is_used(v, o->sclust)) {
+        /* by a new entry that is not complete yet: that needs what is in here */
+        if (waiting && !o->is_dir)
+            for (uint32_t i = 0; i < v->nfinals; ++i) {
+                const Final *f = &v->finals[i];
+                if (!f->broken || f->is_dir || f->ignored || f->sclust != o->sclust) continue;
+                if (f->touched || f->chash != o->chash) o->stale = 1;
+                return true;
+            }
+        return false;
+    }
+    if (!fat_next(v, o->sclust)) return false;
+    if (!o->is_dir) {
+        Final f = { .is_dir = 0 };
+        if (chain_hash(v, o->sclust, o->size, &f) != o->chash || f.touched) o->stale = 1;
+    }
+    return true;
 }
 
 static uint32_t run_hash(uint32_t start, uint32_t n) {
     uint32_t h = 2166136261u;
     for (uint32_t k = 0; k < n; ++k) h = mix(h, start + k);
-    return h;
+    return h | 1u;
 }
 
 static int orig_path_cmp(const Vfat *v, uint32_t a, uint32_t b) {
@@ -984,18 +1054,30 @@ static void sort_idx(Vfat *v, uint32_t *idx, uint32_t n, bool by_path) {
         }
 }
 
-static VfatResult index_origs(Vfat *v) {
-    if (v->orig_by_clus) v->mem.free(v->orig_by_clus);
-    if (v->orig_by_path) v->mem.free(v->orig_by_path);
-    v->orig_by_clus = zalloc(v, sizeof(uint32_t) * (v->norigs + 1));
-    v->orig_by_path = zalloc(v, sizeof(uint32_t) * (v->norigs + 1));
-    if (!v->orig_by_clus || !v->orig_by_path) return VFAT_NO_MEMORY;
+/* Room for n originals and their two indices. */
+static bool room_for(Vfat *v, uint32_t n) {
+    if (!grow(v, (void **)&v->origs, &v->ocap, n, sizeof(Orig))) return false;
+    if (n <= v->icap) return true;
+    uint32_t *a = v->mem.alloc(sizeof(uint32_t) * n), *b = v->mem.alloc(sizeof(uint32_t) * n);
+    if (!a || !b) {
+        if (a) v->mem.free(a);
+        if (b) v->mem.free(b);
+        return false;
+    }
+    if (v->orig_by_clus) { memcpy(a, v->orig_by_clus, sizeof(uint32_t) * v->icap); v->mem.free(v->orig_by_clus); }
+    if (v->orig_by_path) { memcpy(b, v->orig_by_path, sizeof(uint32_t) * v->icap); v->mem.free(v->orig_by_path); }
+    v->orig_by_clus = a;
+    v->orig_by_path = b;
+    v->icap = n;
+    return true;
+}
+
+static void index_origs(Vfat *v) {
     for (uint32_t i = 0; i < v->norigs; ++i) v->orig_by_clus[i] = v->orig_by_path[i] = i;
     sort_idx(v, v->orig_by_clus, v->norigs, false);
     sort_idx(v, v->orig_by_path, v->norigs, true);
     v->files = 0;
     for (uint32_t i = 0; i < v->norigs; ++i) v->files += !v->origs[i].is_dir;
-    return VFAT_OK;
 }
 
 static uint32_t orig_by_path(const Vfat *v, const char *path) {
@@ -1028,7 +1110,7 @@ static uint32_t orig_by_clus(const Vfat *v, uint32_t c) {
 
 /* Initial state: the snapshot as built. */
 static VfatResult init_origs(Vfat *v) {
-    if (!grow(v, (void **)&v->origs, &v->ocap, v->nnodes, sizeof(Orig))) return VFAT_NO_MEMORY;
+    if (!room_for(v, v->nnodes)) return VFAT_NO_MEMORY;
     v->norigs = 0;
     for (uint32_t i = 1; i < v->nnodes; ++i) {
         Node *n = &v->nodes[i];
@@ -1045,7 +1127,8 @@ static VfatResult init_origs(Vfat *v) {
         o->chash = o->sclust ? run_hash(n->clus, n->nclus) : 0;
         o->node = i;
     }
-    return index_origs(v);
+    index_origs(v);
+    return VFAT_OK;
 }
 
 static bool junk(const char *name) {
@@ -1059,7 +1142,7 @@ static bool junk(const char *name) {
     return false;
 }
 
-static VfatResult add_final(Vfat *v, const char *path, const FILINFO *fi, uint32_t sclust) {
+static VfatResult add_final(Vfat *v, const char *path, const FILINFO *fi, uint32_t sclust, bool ignored) {
     if (!grow(v, (void **)&v->finals, &v->fcap, v->nfinals + 1, sizeof(Final))) return VFAT_NO_MEMORY;
     Final *f = &v->finals[v->nfinals];
     memset(f, 0, sizeof(*f));
@@ -1069,9 +1152,43 @@ static VfatResult add_final(Vfat *v, const char *path, const FILINFO *fi, uint32
     f->size = f->is_dir ? 0 : (uint32_t)fi->fsize;
     f->sclust = sclust;
     f->orig = NONE;
-    if (!f->is_dir && sclust) f->chash = chain_hash(v, sclust, f->size, &f->touched);
+    f->ignored = ignored;
+    bool taken = is_cluster(v, sclust) && is_used(v, sclust);
+    if (f->is_dir) {
+        /* Every folder has clusters of its own and begins with ".". If not, the
+           host is half-way through writing it. (Were it followed all the same,
+           a folder that leads back to itself would take all the memory.) */
+        uint8_t s[VFAT_SECTOR];
+        if (!is_cluster(v, sclust) || taken || vfat_read(v, clus_lba(v, sclust), 1, s) != VFAT_OK ||
+            s[0] != '.' || s[1] != ' ' || !(s[11] & 0x10)) return VFAT_BAD_FS;
+    }
+    if (sclust) f->chash = chain_hash(v, sclust, f->size, f);
+    if (taken || (f->size && !sclust)) f->broken = 1;       /* renamed, and its old entry is still there, or the like */
     ++v->nfinals;
     return VFAT_OK;
+}
+
+/* The same name twice in a folder: the host is half-way through replacing the
+   one by the other, and FatFs would open the first for both. */
+static VfatResult twins(Vfat *v) {
+    uint32_t n = v->nfinals, *idx = v->mem.alloc(sizeof(uint32_t) * (n + 1));
+    if (!idx) return VFAT_NO_MEMORY;
+    for (uint32_t i = 0; i < n; ++i) idx[i] = i;
+    for (uint32_t gap = n / 2; gap; gap /= 2)
+        for (uint32_t i = gap; i < n; ++i) {
+            uint32_t t = idx[i], j = i;
+            while (j >= gap && strcmp(v->finals[idx[j - gap]].path, v->finals[t].path) > 0) { idx[j] = idx[j - gap]; j -= gap; }
+            idx[j] = t;
+        }
+    VfatResult r = VFAT_OK;
+    for (uint32_t i = 1; i < n; ++i) {
+        Final *a = &v->finals[idx[i - 1]], *b = &v->finals[idx[i]];
+        if (strcmp(a->path, b->path)) continue;
+        if (a->is_dir || b->is_dir) r = VFAT_BAD_FS;
+        a->broken = b->broken = 1;
+    }
+    v->mem.free(idx);
+    return r;
 }
 
 /* Walk the volume as the host left it (breadth first). */
@@ -1091,7 +1208,8 @@ static VfatResult walk(Vfat *v) {
             len = cat(child, sizeof(child), len, "/");
             len = cat(child, sizeof(child), len, fi.fname);
             if (len + 1 >= sizeof(child)) continue;
-            if (junk(fi.fname) && orig_by_path(v, child) == NONE) continue;
+            bool ignored = (current >= 0 && v->finals[current].ignored) ||
+                (junk(fi.fname) && orig_by_path(v, child) == NONE);
             uint32_t sclust = 0;
             if ((fi.fattrib & AM_DIR) || fi.fsize) {
                 if (fi.fattrib & AM_DIR) {
@@ -1106,7 +1224,7 @@ static VfatResult walk(Vfat *v) {
                     f_close(&fil);
                 }
             }
-            VfatResult r = add_final(v, child, &fi, sclust);
+            VfatResult r = add_final(v, child, &fi, sclust, ignored);
             if (r != VFAT_OK) { f_closedir(&dir); return r; }
         }
         f_closedir(&dir);
@@ -1164,6 +1282,22 @@ static int depth(const char *p) {
     return d;
 }
 
+/* Are parts of it in a file that the calculator does not have any more? (It has
+   come back from the host's trash.) They would read as zeros. */
+static bool lost(Vfat *v, const Final *f) {
+    if (!v->ngone) return false;
+    uint32_t secs = (f->size + VFAT_SECTOR - 1) / VFAT_SECTOR;
+    for (uint32_t c = f->sclust, k = 0; secs && is_cluster(v, c) && k <= v->clusters; ++k) {
+        const Run *r = c < v->used_end ? find_run(v, c) : NULL;
+        bool gone = r && !v->nodes[r->node].is_dir && v->nodes[r->node].gone;
+        for (uint32_t i = 0; i < v->spc && secs; ++i, --secs)
+            if (gone && !ov_has(v, clus_lba(v, c) + i) &&
+                ((c - r->start) * v->spc + i) * VFAT_SECTOR < v->nodes[r->node].size) return true;
+        c = fat_next(v, c);
+    }
+    return false;
+}
+
 /* Keep the host's view of a rewritten file independent of the calculator
    files it was built from (they may be moved or deleted next). */
 static VfatResult materialize(Vfat *v, const Final *f) {
@@ -1212,16 +1346,15 @@ static void clear_dirty(Vfat *v) {
     v->dirty_blocks = 0;
 }
 
-/* After applying: the calculator now holds the host's view. */
-static VfatResult rebase(Vfat *v) {
-    Orig *origs = zalloc(v, sizeof(Orig) * (v->nfinals + 1));
-    if (!origs) return VFAT_NO_MEMORY;
+/* After applying: the calculator now holds the host's view, and what is still
+   on its way. (origs has room for them all, and so has "next".) */
+static void rebase(Vfat *v, Orig *next) {
     uint32_t n = 0;
     for (uint32_t i = 0; i < v->nfinals; ++i) {
         Final *f = &v->finals[i];
-        if (f->failed && !f->is_dir) continue;
-        if (!f->cpath) continue;
-        Orig *o = &origs[n++];
+        if (f->failed || !f->cpath) continue;
+        Orig *o = &next[n++];
+        memset(o, 0, sizeof(*o));
         o->dpath = f->path;
         o->cpath = f->cpath;
         o->sclust = f->sclust;
@@ -1230,42 +1363,84 @@ static VfatResult rebase(Vfat *v) {
         o->is_dir = f->is_dir;
         o->node = f->orig != NONE ? v->origs[f->orig].node : NONE;
     }
-    v->mem.free(v->origs);
-    v->origs = origs;
+    for (uint32_t i = 0; i < v->norigs; ++i) if (v->origs[i].keep) next[n++] = v->origs[i];
+    memcpy(v->origs, next, sizeof(Orig) * n);
     v->norigs = n;
-    v->ocap = v->nfinals + 1;
-    return index_origs(v);
+    index_origs(v);
 }
 
-VfatResult vfat_sync(Vfat *v, const VfatSyncHooks *hooks, VfatReport *rep) {
+/* A folder that is to go, and what is still in it. */
+static bool holds_kept(const Vfat *v, const Orig *dir) {
+    size_t n = strlen(dir->cpath);
+    for (uint32_t i = 0; i < v->norigs; ++i) {
+        const Orig *o = &v->origs[i];
+        if (o->keep && o != dir && !strncmp(o->cpath, dir->cpath, n) && o->cpath[n] == '/') return true;
+    }
+    return false;
+}
+
+static void delete_orig(Vfat *v, Orig *o, VfatReport *rep) {
+    if (v->be.unlink(v->be.ctx, o->cpath) < 0) { report_error(rep, "Cannot delete", o->dpath); return; }
+    ++rep->files_deleted;
+    if (o->node != NONE) { v->nodes[o->node].gone = 1; ++v->ngone; }
+}
+
+/* The calculator is full, and new files are to be written. What the host has
+   simply deleted (nothing takes its place) can go first. The new ones may well
+   have its clusters: whatever of its data they need is kept in RAM. */
+static bool make_room(Vfat *v, VfatReport *rep) {
+    bool any = false;
+    for (uint32_t i = 0; i < v->nfinals; ++i) {
+        const Final *f = &v->finals[i];
+        if (!f->is_dir && !f->failed && f->orig == NONE && f->sclust && materialize(v, f) != VFAT_OK) return false;
+    }
+    for (uint32_t i = 0; i < v->norigs; ++i) {
+        Orig *o = &v->origs[i];
+        if (o->is_dir || o->matched || o->keep || o->done) continue;
+        bool replaced = false;
+        for (uint32_t k = 0; k < v->nfinals && !replaced; ++k) replaced = !strcmp(v->finals[k].path, o->dpath);
+        if (replaced) continue;
+        delete_orig(v, o, rep);
+        o->done = 1;
+        any = true;
+    }
+    return any;
+}
+
+static VfatResult sync(Vfat *v, const VfatSyncHooks *hooks, VfatReport *rep) {
     static FATFS fs;
-    VfatReport dummy;
-    if (!rep) rep = &dummy;
-    memset(rep, 0, sizeof(*rep));
-    if (!vfat_dirty(v)) return VFAT_OK;
-    if (!v->origs && init_origs(v) != VFAT_OK) return VFAT_NO_MEMORY;
-    sync_vfat = v;
     v->fat_cache_lba = NONE;
     v->nfinals = 0;
-    for (uint32_t i = 0; i < v->norigs; ++i) v->origs[i].matched = 0;
-    if (f_mount(&fs, "", 1) != FR_OK) { sync_vfat = NULL; return VFAT_BAD_FS; }
+    for (uint32_t i = 0; i < v->norigs; ++i) v->origs[i].matched = v->origs[i].keep = v->origs[i].done = 0;
+    if (f_mount(&fs, "", 1) != FR_OK) return VFAT_BAD_FS;
     VfatResult r = walk(v);
-    if (r != VFAT_OK) { f_unmount(""); sync_vfat = NULL; return r; }
+    if (r == VFAT_OK) r = twins(v);
+    if (r != VFAT_OK) return r;
 
     /* Classify. */
-    unsigned new_files = 0, moves = 0, deletes = 0;
+    unsigned new_files = 0, new_dirs = 0, moves = 0, deletes = 0, waiting = 0;
     for (uint32_t i = 0; i < v->nfinals; ++i) {
         Final *f = &v->finals[i];
+        if (f->ignored) { f->failed = 1; continue; }
         if (f->is_dir) {
             uint32_t o = orig_by_path(v, f->path);
             if (o != NONE && v->origs[o].is_dir) { f->orig = o; f->cpath = v->origs[o].cpath; v->origs[o].matched = 1; }
+            else ++new_dirs;
             continue;
         }
         uint32_t o = NONE;
+        if (f->broken) {
+            /* Its entry is there, but not all of its clusters are, or an older
+               entry is there, too: the rest is still to come, and what the
+               calculator has stays until then. */
+            f->failed = 1;
+            ++waiting;
+            continue;
+        }
         if (f->sclust && !f->touched) {
             o = orig_by_clus(v, f->sclust);
             if (o != NONE && (v->origs[o].matched || v->origs[o].size != f->size ||
-                              v->origs[o].chash != f->chash)) o = NONE;
+                              v->origs[o].chash != f->chash || v->origs[o].stale)) o = NONE;
         } else if (!f->sclust) {
             o = orig_by_path(v, f->path);       /* empty file kept in place */
             if (o != NONE && (v->origs[o].is_dir || v->origs[o].size || v->origs[o].matched)) o = NONE;
@@ -1277,48 +1452,71 @@ VfatResult vfat_sync(Vfat *v, const VfatSyncHooks *hooks, VfatReport *rep) {
             else f->cpath = v->origs[o].cpath;
         } else ++new_files;
     }
-    for (uint32_t i = 0; i < v->norigs; ++i)
-        if (!v->origs[i].is_dir && !v->origs[i].matched) ++deletes;
-    if (deletes && hooks && hooks->confirm_deletes && (deletes >= 20 || deletes * 2 > v->files) &&
-        !hooks->confirm_deletes(hooks->user, deletes, v->files)) {
-        f_unmount("");
-        sync_vfat = NULL;
-        return VFAT_CANCELLED;
+    for (uint32_t i = 0; i < v->norigs; ++i) {
+        Orig *o = &v->origs[i];
+        if (o->matched) continue;
+        if (in_transit(v, o, waiting != 0)) { o->keep = 1; ++rep->in_transit; }
+        else if (!o->is_dir) ++deletes;
     }
+    if (deletes && hooks && hooks->confirm_deletes && (deletes >= 20 || deletes * 2 > v->files) &&
+        !hooks->confirm_deletes(hooks->user, deletes, v->files)) return VFAT_CANCELLED;
     unsigned total = new_files + moves + deletes, done = 0;
-    char tmp[VFAT_PATH_MAX], dst[VFAT_PATH_MAX], src[VFAT_PATH_MAX];
+    char tmp[VFAT_PATH_MAX], dst[VFAT_PATH_MAX];
     #define PROGRESS(name) do { if (hooks && hooks->progress) hooks->progress(hooks->user, ++done, total, name); } while (0)
+
+    /* All the memory for keeping account of it, before anything is changed. */
+    uint32_t most = v->norigs + v->nfinals + new_dirs + 1;
+    Orig *next = room_for(v, most) ? v->mem.alloc(sizeof(Orig) * most) : NULL;
+    uint8_t *buf = next ? v->mem.alloc(COPY_CHUNK) : NULL;
+    if (!buf) {
+        if (next) v->mem.free(next);
+        return VFAT_NO_MEMORY;
+    }
 
     /* 1. Stage new and changed files under temporary names, and keep the
           host's view of them in RAM. */
-    uint8_t *buf = v->mem.alloc(COPY_CHUNK);
-    if (!buf) { f_unmount(""); sync_vfat = NULL; return VFAT_NO_MEMORY; }
     for (uint32_t i = 0; i < v->nfinals; ++i) {
         Final *f = &v->finals[i];
-        if (f->is_dir || f->orig != NONE) continue;
+        if (f->is_dir || f->failed || f->orig != NONE) continue;
         const char *slash = strrchr(f->path, '/');
         if (junk(slash ? slash + 1 : f->path)) { ++rep->skipped; f->failed = 1; continue; }
+        uint32_t o = orig_by_path(v, f->path);
+        if (o != NONE && v->origs[o].keep) { f->failed = 1; ++waiting; continue; }      /* its place is not free yet */
         PROGRESS(f->path);
         f->temp = ++v->temp_seq;
         temp_path(v, f->temp, tmp, sizeof(tmp));
-        VfatResult cr = copy_new(v, f, tmp, buf);
+        VfatResult cr = lost(v, f) ? VFAT_CANCELLED : copy_new(v, f, tmp, buf);
+        if (cr == VFAT_IO && make_room(v, rep)) cr = copy_new(v, f, tmp, buf);
         if (cr == VFAT_OK && f->sclust) cr = materialize(v, f);
         if (cr != VFAT_OK) {
-            report_error(rep, cr == VFAT_IO ? "Cannot write" : cr == VFAT_NO_SPACE ? "Buffer full" : "Unreadable", f->path);
+            report_error(rep, cr == VFAT_IO ? "Cannot write" : cr == VFAT_NO_SPACE ? "Buffer full" :
+                         cr == VFAT_CANCELLED ? "Already deleted" : "Unreadable", f->path);
             v->be.unlink(v->be.ctx, tmp);
             f->failed = 1;
             f->temp = 0;
         }
     }
     v->mem.free(buf);
-    f_unmount("");
-    sync_vfat = NULL;
+    /* What goes into the host's trash goes on the calculator, but can come back. */
+    for (uint32_t i = 0; i < v->nfinals; ++i) {
+        const Final *f = &v->finals[i];
+        if (!f->ignored || f->is_dir || f->broken || !f->sclust || f->size > TRASH_MOST) continue;
+        uint32_t o = orig_by_clus(v, f->sclust);
+        if (o != NONE && !v->origs[o].matched && v->ram_used + f->size / VFAT_BLOCK < v->ov_max / 2u) materialize(v, f);
+    }
     if (v->be.read_done) v->be.read_done(v->be.ctx);
 
     /* 2. Move renamed originals out of the way. */
     for (uint32_t i = 0; i < v->nfinals; ++i) {
         Final *f = &v->finals[i];
-        if (f->is_dir || f->orig == NONE || f->cpath) continue;
+        if (f->is_dir || f->failed || f->orig == NONE || f->cpath) continue;
+        uint32_t o = orig_by_path(v, f->path);
+        if (o != NONE && v->origs[o].keep) {            /* its new place is not free yet: it stays where it is */
+            v->origs[f->orig].keep = 1;
+            f->failed = 1;
+            ++waiting;
+            continue;
+        }
         PROGRESS(f->path);
         f->temp = ++v->temp_seq;
         temp_path(v, f->temp, tmp, sizeof(tmp));
@@ -1334,24 +1532,20 @@ VfatResult vfat_sync(Vfat *v, const VfatSyncHooks *hooks, VfatReport *rep) {
           replacement could not be written). */
     for (uint32_t i = 0; i < v->norigs; ++i) {
         Orig *o = &v->origs[i];
-        if (o->is_dir || o->matched) continue;
-        bool keep = false;
-        for (uint32_t k = 0; k < v->nfinals; ++k)
-            if (v->finals[k].failed && !v->finals[k].is_dir && !strcmp(v->finals[k].path, o->dpath)) { keep = true; break; }
-        if (keep) { ++rep->skipped; continue; }
+        if (o->is_dir || o->matched || o->keep || o->done) continue;
+        for (uint32_t k = 0; k < v->nfinals && !o->keep; ++k)
+            if (v->finals[k].failed && !v->finals[k].is_dir && !strcmp(v->finals[k].path, o->dpath)) o->keep = 1;
+        if (o->keep) { ++rep->skipped; continue; }
         PROGRESS(o->dpath);
-        if (v->be.unlink(v->be.ctx, o->cpath) < 0) report_error(rep, "Cannot delete", o->dpath);
-        else {
-            ++rep->files_deleted;
-            if (o->node != NONE) v->nodes[o->node].gone = 1;
-        }
+        delete_orig(v, o, rep);
     }
 
     /* 4. Remove folders the host removed, deepest first. */
     for (int d = 64; d >= 1; --d)
         for (uint32_t i = 0; i < v->norigs; ++i) {
             Orig *o = &v->origs[i];
-            if (!o->is_dir || o->matched || depth(o->dpath) != d) continue;
+            if (!o->is_dir || o->matched || o->keep || depth(o->dpath) != d) continue;
+            if (holds_kept(v, o)) { o->keep = 1; continue; }
             if (v->be.rmdir(v->be.ctx, o->cpath) < 0) report_error(rep, "Cannot remove folder", o->dpath);
             else ++rep->dirs_removed;
         }
@@ -1360,14 +1554,14 @@ VfatResult vfat_sync(Vfat *v, const VfatSyncHooks *hooks, VfatReport *rep) {
     for (int d = 1; d <= 64; ++d)
         for (uint32_t i = 0; i < v->nfinals; ++i) {
             Final *f = &v->finals[i];
-            if (!f->is_dir || f->orig != NONE || depth(f->path) != d) continue;
+            if (!f->is_dir || f->ignored || f->orig != NONE || depth(f->path) != d) continue;
             if (!calc_path(v, f->path, dst, sizeof(dst)) || v->be.mkdir(v->be.ctx, dst) < 0) {
                 report_error(rep, "Cannot create folder", f->path);
                 continue;
             }
             f->cpath = strdup_a(v, dst);
             /* Children resolve through this folder from now on. */
-            if (f->cpath && grow(v, (void **)&v->origs, &v->ocap, v->norigs + 1, sizeof(Orig))) {
+            if (f->cpath) {
                 Orig *o = &v->origs[v->norigs++];
                 memset(o, 0, sizeof(*o));
                 o->dpath = f->path;
@@ -1407,7 +1601,25 @@ VfatResult vfat_sync(Vfat *v, const VfatSyncHooks *hooks, VfatReport *rep) {
         } else ++rep->files_written;
     }
     #undef PROGRESS
-    (void)src;
     clear_dirty(v);
-    return rebase(v);
+    rebase(v, next);
+    v->mem.free(next);
+    v->incomplete = waiting != 0;
+    return waiting ? VFAT_INCOMPLETE : VFAT_OK;
+}
+
+VfatResult vfat_sync(Vfat *v, const VfatSyncHooks *hooks, VfatReport *rep) {
+    VfatReport dummy;
+    if (!rep) rep = &dummy;
+    memset(rep, 0, sizeof(*rep));
+    if (!vfat_dirty(v)) return VFAT_OK;
+    v->used = zalloc(v, (v->clusters + 2 + 7) / 8);
+    if (!v->used) return VFAT_NO_MEMORY;
+    sync_vfat = v;
+    VfatResult r = sync(v, hooks, rep);
+    f_unmount("");
+    sync_vfat = NULL;
+    v->mem.free(v->used);
+    v->used = NULL;
+    return r;
 }

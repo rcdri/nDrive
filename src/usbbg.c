@@ -22,8 +22,10 @@
 
 enum {
     GISR0 = 0x144, GISR1 = 0x148, GISR2 = 0x14c, FIFO2 = 0x1b8, FIFO3 = 0x1bc,
-    DMA3 = 0x318, DMA4 = 0x320, DMASR = 0x328, EP2_IN = 0x164, TX0BYTE = 0x154, RX0BYTE = 0x150
+    DMA3 = 0x318, DMA4 = 0x320, DMASR = 0x328, EP2_IN = 0x164, TX0BYTE = 0x154, RX0BYTE = 0x150,
+    CXFIFO = 0x120
 };
+#define FIFO3_EMPTY (1u << 11)          /* in CXFIFO */
 #define OUT_CH 3u
 #define IN_CH 4u
 
@@ -64,7 +66,7 @@ static struct {
     uint32_t rtc_base, ms_base;
     uint8_t cmd;
     volatile uint32_t resets;
-    uint32_t seen_resets;
+    uint32_t seen_resets, seen_cancels;
     UsbBgStatus *status;
 } bg;
 
@@ -166,7 +168,24 @@ static bool reset_seen(void) {
 
 #define MIN_POLLS 200000u       /* a timeout also needs this many status polls */
 
-static int dma_why;             /* 0 ok, 1 controller fault, 2 bus reset, 3 timeout */
+static int dma_why;             /* 0 ok, 1 controller fault, 2 bus reset, 3 timeout, 4 the computer does not want it any more */
+
+static uint32_t out_available(void) {
+    if (!(rd(GISR1) & (3u << 4))) return 0;
+    return rd(FIFO2) & 0x7ff;
+}
+
+/* A copy has been cancelled on the computer: it says so, or does not read on
+   and sends its next command. */
+static bool given_up(uint32_t waited_ms) {
+    return bg.seen_cancels != usbhook.cancels || (waited_ms > 20 && out_available());
+}
+
+/* What the computer has not fetched when its next command is there would be
+   taken for the answer to that. */
+static void drop_unread(void) {
+    if (!(rd(CXFIFO) & FIFO3_EMPTY)) wr(FIFO3, 0x1000);
+}
 
 static bool dma(unsigned ch, void *buf, uint32_t len, bool to_host, unsigned timeout_ms) {
     if (!uncached) cache_clean(buf, len);
@@ -182,6 +201,7 @@ static bool dma(unsigned ch, void *buf, uint32_t len, bool to_host, unsigned tim
         ++polls;
         now = usb_millis();
         if (reset_seen()) { dma_why = 2; break; }
+        if (to_host && given_up(now - start)) { dma_why = 4; break; }
         if (polls >= MIN_POLLS && now - start > timeout_ms) { dma_why = 3; break; }
     }
     wr(DMASR, 1u << ch | 1u << (16 + ch));
@@ -189,7 +209,8 @@ static bool dma(unsigned ch, void *buf, uint32_t len, bool to_host, unsigned tim
         wr(reg, 0);
         wr(ch == OUT_CH ? FIFO2 : FIFO3, 0x1000);
         UsbBgStatus *st = bg.status;
-        if (st) {
+        if (st && dma_why == 4) ++st->aborted;
+        else if (st) {
             ++st->errors;
             if (dma_why == 1) ++st->dma_faults;
             else if (dma_why == 2) ++st->aborted;
@@ -222,11 +243,6 @@ static bool dma_in(void *buf, uint32_t len, unsigned timeout_ms) {
         if (!dma(IN_CH, (uint8_t *)buf + off, n, true, timeout_ms)) return false;
     }
     return true;
-}
-
-static uint32_t out_available(void) {
-    if (!(rd(GISR1) & (3u << 4))) return 0;
-    return rd(FIFO2) & 0x7ff;
 }
 
 /* ---------------------------------------------- USB drive (bulk-only, SCSI) */
@@ -285,6 +301,8 @@ void usbbg_drive_service(Msc *m, UsbBgStatus *status, unsigned idle_ms, unsigned
         if (!n) continue;
         bg.mps = usbhook_mps();
         m->mps = bg.mps;
+        bg.seen_cancels = usbhook.cancels;
+        drop_unread();
         command(m, n);
         last = usb_millis();
         if (status) status->last_activity_ms = last;
@@ -314,7 +332,8 @@ static void zlp(void) {
 /* Take what the computer sent. Commands arrive as one short packet; file data
    is collected into larger pieces so the file is written in few calls. */
 static bool receive(Mtp *m) {
-    uint32_t fill = 0;
+    uint32_t fill = 0, last = 0;
+    if (!mtp_receiving(m)) drop_unread();
     for (;;) {
         uint32_t avail = out_available();
         if (!avail) {
@@ -326,9 +345,10 @@ static bool receive(Mtp *m) {
         if (avail > DATA_BUF - fill) break;
         if (!dma(OUT_CH, data_buf + fill, avail, false, 1000)) return false;
         fill += avail;
-        if (avail < bg.mps) break;                  /* short packet: end of the transfer */
+        if (avail < bg.mps) { last = avail; break; }    /* short packet: end of the transfer */
     }
-    if (fill) mtp_rx(m, data_buf, fill);
+    if (last) mtp_rx_end(m, data_buf, fill, last);
+    else if (fill) mtp_rx(m, data_buf, fill);
     return true;
 }
 
@@ -345,7 +365,7 @@ static bool transmit(Mtp *m) {
 }
 
 bool usbbg_pending(void) {
-    return usbhook.configured && (out_available() != 0 || (bg.mtp && mtp_tx_pending(bg.mtp)));
+    return usbhook.configured && (out_available() != 0 || (bg.mtp && (mtp_tx_pending(bg.mtp) || bg.seen_cancels != usbhook.cancels)));
 }
 
 void usbbg_service(Mtp *m, UsbBgStatus *status, unsigned idle_ms, unsigned budget_ms) {
@@ -364,6 +384,11 @@ void usbbg_service(Mtp *m, UsbBgStatus *status, unsigned idle_ms, unsigned budge
         if (reset_seen()) break;
         bg.mps = usbhook_mps();
         bool busy = false, ok = true;
+        if (bg.seen_cancels != usbhook.cancels) {       /* half a file goes, what is left of a list is not sent */
+            bg.seen_cancels = usbhook.cancels;
+            mtp_reset(m);
+            bg.container = 0;
+        }
         if (mtp_tx_pending(m)) { ok = transmit(m); busy = true; }
         else if (out_available()) { ok = receive(m); busy = true; }
         /* A zero-length packet from the computer (end of a transfer that is a

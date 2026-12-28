@@ -540,7 +540,12 @@ static void send_object_info(Mtp *m) {
         if (!h && m->fs.mkdir(m->fs.ctx, m->path) < 0) { respond(m, RC_ACCESS_DENIED); return; }
         if (!h) { h = add_obj(m, parent, name, true, 0, m->fs.now ? m->fs.now(m->fs.ctx) : 0); ++m->stats.folders; }
     } else {
-        if (!h) h = add_obj(m, parent, name, false, rd32(d + 8), 0);
+        /* Say it before the computer sends megabytes for nothing. */
+        uint64_t total, room;
+        uint32_t size = rd32(d + 8);
+        if (size != 0xffffffffu && m->fs.space && m->fs.space(m->fs.ctx, &total, &room) >= 0 &&
+            size > room + (h ? m->obj[h - 1].size : 0)) { respond(m, RC_STORE_FULL); return; }
+        if (!h) h = add_obj(m, parent, name, false, size, 0);
         m->send_handle = h;
     }
     if (!h) { respond(m, RC_GENERAL_ERROR); return; }
@@ -607,6 +612,8 @@ static void move_object(Mtp *m) {
     for (uint32_t a = parent; a != ROOT; a = m->obj[a - 1].parent)      /* not into itself */
         if (a == h) { respond(m, RC_INVALID_PARENT); return; }
     list_dir(m, parent);
+    o = obj(m, h);                                      /* the list may have moved to larger memory */
+    if (!o) { respond(m, RC_INVALID_HANDLE); return; }
     if (find_child(m, parent, o->name) || !obj_path(m, h, m->path) ||
         !child_path(m, parent, o->name, m->path2) ||
         m->fs.rename(m->fs.ctx, m->path, m->path2) < 0) { respond(m, RC_ACCESS_DENIED); return; }
@@ -796,6 +803,22 @@ void mtp_rx(Mtp *m, const uint8_t *d, uint32_t n) {
         m->head_n = 0;
         command(m);
     }
+}
+
+void mtp_rx_end(Mtp *m, const uint8_t *d, uint32_t n, uint32_t last) {
+    const uint8_t *p = d + n - last;
+    if (last >= 12 && last <= sizeof(m->head) && rd32(p) == last && rd16(p + 4) == 1) {
+        /* As long as just what is missing of a file? Then its number has to be one of the
+           next (some may have got lost with that file), and what it asks for something. */
+        bool fits = m->state == ST_DATA_OUT && m->out_head && n == m->out_total - m->out_got;
+        unsigned what = rd16(p + 6) >> 12;
+        if (!fits || (rd32(p + 8) - m->tid - 1u < 64u && (what == 1 || what == 9))) {
+            abort_transfer(m);                          /* what came before it is left from that copy */
+            d = p;
+            n = last;
+        }
+    }
+    mtp_rx(m, d, n);
 }
 
 static void header(uint8_t h[12], uint32_t length, uint16_t type, uint16_t code, uint32_t tid) {

@@ -191,6 +191,9 @@ uint32_t usbhook_read(const uint32_t *handle, uint32_t off) {
             string_pending = mtp_mode && (v & 0xffffu) == 0x0680u && (v >> 16) == (0x0300u | STR_MTP);
             if (string_pending) v = (v & 0xff00ffffu) | 1u << 16;
         }
+        /* MTP's class requests "cancel" and "device reset". The OS refuses them,
+           but what was going on has ended. */
+        if (!setup_count && ((v & 0xffffu) == 0x6421u || (v & 0xffffu) == 0x6621u)) ++usbhook.cancels;
         ++setup_count;
         ++usbhook.activity;                         /* a host is talking */
         break;

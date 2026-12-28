@@ -253,7 +253,8 @@ try:
     send('get /big14.tns %s/big14.tns' % got)
     sync(timeout=900)
     ok(os.path.exists(got + '/big14.tns') and sha(got + '/big14.tns') == sha(bigf), '14 MB file intact on the calculator')
-    send('rm /big14.tns', 'wait 9000')
+    # (the OS says "Document Deleted": nDrive's question below waits until that box is closed)
+    send('rm /big14.tns', 'wait 2000', 'key esc', 'wait 7000')
     sync()
     tail = since(lambda: send('msc tur'))
     total = int(tail.split('[msc sectors ')[1].split(']')[0]) if '[msc sectors ' in tail else total

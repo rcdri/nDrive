@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "resident.h"
+#include "usbbg.h"
 
 #define S_DIR 0040000u
 
@@ -19,7 +20,8 @@ typedef struct {
 } NucStat;
 
 static struct {
-    int fd;
+    int fd;                             /* the file that the computer is reading, and when it last did */
+    uint32_t read_ms;
     char path[FS_PATH_MAX];
     void *(*opendir)(const char *);
     struct { char d_name[1]; } *(*readdir)(void *);
@@ -136,6 +138,32 @@ static bool is_scratch(const char *name) {
     return !strcmp(name, "ndrive.swp") || !strcmp(name, "ndrive.swp.tns");
 }
 
+/* stat() looks for a file in its folder from the beginning. For every file of a
+   folder of 300 that takes 5 s, and the calculator stands still. But an open
+   folder begins with what the file system knows of the entry that readdir()
+   returns next (Nucleus's DSTAT), so all of it can be read there. */
+enum { DSTAT_NAME = 0x0d, DSTAT_ATTR = 0x10d, DSTAT_TIME = 0x118, DSTAT_DATE = 0x11a, DSTAT_SIZE = 0x120, DSTAT_END = 0x124 };
+
+typedef struct { uint32_t size, mtime; bool is_dir; } Entry;
+#define YEARS_70_80 315532800u          /* TI-OS's stat() counts the seconds from 1980 on */
+
+/* 0 if there is no such time */
+static uint32_t unix_time(uint32_t date, uint32_t time) {
+    uint32_t y = (date >> 9) + 1980u, m = date >> 5 & 15u, d = date & 31u;
+    if (time >> 11 > 23u || (time >> 5 & 63u) > 59u || !m) return 0;
+    if (m > 2u) m -= 3u; else { m += 9u; --y; }
+    uint32_t days = y * 365u + y / 4u - y / 100u + y / 400u + (153u * m + 2u) / 5u + d - 719469u;
+    return days * 86400u + (time >> 11) * 3600u + (time >> 5 & 63u) * 60u + (time & 31u) * 2u;
+}
+
+static Entry entry_of(const uint8_t *dstat) {
+    #define H(at) (uint32_t)(dstat[at] | dstat[(at) + 1] << 8)
+    Entry e = { H(DSTAT_SIZE) | H(DSTAT_SIZE + 2) << 16, unix_time(H(DSTAT_DATE), H(DSTAT_TIME)),
+                (dstat[DSTAT_ATTR] & 0x10) != 0 };
+    #undef H
+    return e;
+}
+
 static int list(void *ctx, const char *dir, FsListCb cb, void *user) {
     (void)ctx;
     if (!dir[0]) dir = "/";
@@ -146,7 +174,10 @@ static int list(void *ctx, const char *dir, FsListCb cb, void *user) {
     size_t dl = strlen(dir);
     if (dl == 1 && dir[0] == '/') dl = 0;           /* children of the root are "/name" */
     int result = 0;
+    enum { UNKNOWN, YES, NO } quick = UNKNOWN;
     for (;;) {
+        uint8_t dstat[DSTAT_END];
+        memcpy(dstat, d, sizeof(dstat));                /* of the entry that comes now */
         __typeof__(fs.readdir(d)) e = fs.readdir(d);
         if (!e) break;
         const char *name = e->d_name;
@@ -156,11 +187,22 @@ static int list(void *ctx, const char *dir, FsListCb cb, void *user) {
         memcpy(path, dir, dl);
         path[dl] = '/';
         memcpy(path + dl + 1, name, nl + 1);
-        NucStat st;
-        memset(&st, 0, sizeof(st));
-        if (fs.stat(path, &st) < 0) continue;
-        if (logs.on && !st.st_size && !strcmp(path, LOGS_ZIP)) st.st_size = logs_size();
-        if (cb(user, name, (st.st_mode & S_DIR) != 0, st.st_size, st.st_mtime) < 0) { result = -1; break; }
+        Entry it = entry_of(dstat);
+        bool same_name = !strncmp((const char *)dstat + DSTAT_NAME, name, DSTAT_ATTR - DSTAT_NAME);
+        if (quick != YES || !same_name) {
+            /* The first one is asked for in both ways: TI-OS may be another one. */
+            NucStat st;
+            memset(&st, 0, sizeof(st));
+            if (fs.stat(path, &st) < 0) continue;
+            Entry real = { st.st_size, st.st_mtime ? st.st_mtime + YEARS_70_80 : 0, (st.st_mode & S_DIR) != 0 };
+            /* (Its seconds are half of what they should be, its days can be off by one: minutes will do.) */
+            bool same = same_name && it.is_dir == real.is_dir && it.mtime / 60u % 60u == real.mtime / 60u % 60u &&
+                (real.is_dir || it.size == real.size);
+            if (quick == UNKNOWN) quick = same ? YES : NO;
+            if (!same) it = real;
+        }
+        if (logs.on && !it.size && !strcmp(path, LOGS_ZIP)) it.size = logs_size();
+        if (cb(user, name, it.is_dir, it.size, it.mtime) < 0) { result = -1; break; }
     }
     fs.closedir(d);
     return result;
@@ -173,7 +215,10 @@ static void read_done(void *ctx) {
     fs.path[0] = 0;
 }
 
+bool calcfs_left_open(void) { return fs.fd >= 0 && usb_millis() - fs.read_ms > 1000u; }
+
 static int read_at(void *ctx, const char *path, uint32_t off, void *buf, uint32_t len) {
+    fs.read_ms = usb_millis();
     if (fs.fd < 0 || strcmp(fs.path, path)) {
         read_done(ctx);
         const char *file = REAL(path);
@@ -223,7 +268,20 @@ static int space(void *ctx, uint64_t *total, uint64_t *available) {
     return resident_free_space(total, available) ? 0 : -1;
 }
 
-static void *alloc(size_t n) { return fs.malloc(n); }
+/* TI-OS has one heap for everything. Below 1 MB it warns ("Low Memory"), and it
+   crashes or restarts when an app of its own finds nothing there: the Scratchpad
+   needs some 200 KB. So large pieces are to be had only while more than that is
+   left; what the computer writes goes to the scratch file then. */
+#define LARGE (200u << 10)
+#define LEAVE (3u << 19)
+static void *alloc(size_t n) {
+    void *p = fs.malloc(n);
+    if (!p || n < LARGE) return p;
+    void *more = fs.malloc(LEAVE);
+    if (more) { fs.free(more); return p; }
+    fs.free(p);
+    return NULL;
+}
 static void release(void *p) { fs.free(p); }
 
 bool calcfs_init(FsBackend *b, FsAllocator *a) {

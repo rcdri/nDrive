@@ -55,6 +55,9 @@ int resident_rename(const char *from, const char *to);
 int resident_errno(void);
 int resident_seek(int fd, int offset, int whence);
 void resident_keep_awake(void);
+/* Is there room for some more events in the OS's queue? The OS's own routines wait
+   for room when they send one, and the event task must not wait for itself. */
+bool resident_event_room(void);
 /* Run hook on events read in nested loops entered from a resident callback. */
 void resident_set_reentry(void (*hook)(void));
 bool resident_ready(void);

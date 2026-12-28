@@ -36,6 +36,10 @@ void mtp_reset(Mtp *m);
 void mtp_remount(Mtp *m, bool protect_top, const char *storage_name);
 
 void mtp_rx(Mtp *m, const uint8_t *data, uint32_t len);
+/* The same when the last packet, of LAST bytes, was a short one and so has ended
+   its transfer. A command always comes in one: if it is one, and something else
+   was expected, a copy has been cancelled on the computer. */
+void mtp_rx_end(Mtp *m, const uint8_t *data, uint32_t len, uint32_t last);
 
 /* Something to send? */
 bool mtp_tx_pending(const Mtp *m);
