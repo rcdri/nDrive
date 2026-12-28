@@ -1,0 +1,80 @@
+# Builds ndrive.tns with every push. On main it is published as a release afterwards, if it is not the file of the newest release already.
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: build-${{ github.ref }}      # one after the other, so that the newest release is from the newest push
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04         # it has the compiler that nDrive is tested with, ARM GCC 13.2.1
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib ninja-build python3-venv
+
+      - name: Build the Ndless SDK
+        env:
+          SDK_COMMIT: e2cadd8ecd544eeb4b78b3b47f05ac71d1eeae1b      # Ndless r2023
+        run: |
+          git clone https://github.com/giraf-fe/ndless-sdk-cmake "$RUNNER_TEMP/sdk"
+          cd "$RUNNER_TEMP/sdk"
+          git checkout --detach "$SDK_COMMIT"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -r requirements.txt
+          python3 scripts/fetch_upstream.py
+          cmake --preset sdk-release -DPython3_EXECUTABLE="$RUNNER_TEMP/venv/bin/python" \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/ndless-sdk"
+          cmake --build --preset sdk-release
+          cmake --install build/sdk-release
+
+      - name: Build nDrive
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$RUNNER_TEMP/ndless-sdk/share/ndless/cmake/TI-Nspire-Toolchain.cmake" \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/ndless-sdk" -DPython3_EXECUTABLE="$RUNNER_TEMP/venv/bin/python"
+          cmake --build build
+          sha256sum build/ndrive.tns
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: build/ndrive.tns
+          archive: false          # the file itself, not a .zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ndrive.tns
+
+      - name: Publish ndrive.tns
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # The same source always gives the same file, so after a change of the README, say, there is nothing new to publish.
+          if gh release download --pattern ndrive.tns --output newest.tns && cmp ndrive.tns newest.tns; then
+            echo "The newest release has this file already."
+            exit 0
+          fi
+          first=$(date -u +%Y-%m-%d); tag=$first             # 2026-12-28, and 2026-12-28-2 for another one on that day
+          n=1
+          while gh release view "$tag" > /dev/null 2>&1; do n=$((n + 1)); tag=$first-$n; done
+          gh release create "$tag" ndrive.tns --target "$GITHUB_SHA" --latest --title "nDrive $tag" --generate-notes \
+            --notes "Copy \`ndrive.tns\` to the calculator: [how]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY#using-it)."
